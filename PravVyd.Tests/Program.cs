@@ -62,6 +62,7 @@ Check("dr.ru", null);
 Check("user_dr", null);
 Check("vk", null);
 Check("dj", "во");
+Check("dj.", "во.");
 Check("dj", null, ru: true);
 Check("DJ", null);
 Check("Dj", null);
@@ -148,6 +149,133 @@ finally
 word = new AutoLayoutWord(new WordDictionary(path));
 Check("ghbdtn", "привет");
 Check("rjnjhflfh", null);
+
+void Expect(bool condition, string name)
+{
+    if (condition) passed++;
+    else
+    {
+        failed++;
+        Console.Error.WriteLine($"Learning failed: {name}");
+    }
+}
+
+// Профиль в отдельном временном каталоге. Проверяем и реальные запись/чтение Windows DPAPI.
+var dir = Directory.CreateTempSubdirectory("PravVyd.Tests-");
+var learnedFile = Path.Combine(dir.FullName, "learned-v1.dat");
+var manualFile = Path.Combine(dir.FullName, "personal-words.txt");
+try
+{
+    File.WriteAllText(manualFile, "+тг");
+    using (var early = new LearnedWords(Path.Combine(dir.FullName, "missing", "test.dat"), true))
+    {
+        early.Observe("catscope", early.Session!.Value);
+        early.Forget();
+        Expect(!early.Status.HasData, "clear before first save");
+    }
+    using (var learning = new LearnedWords(learnedFile, enabled: true))
+    {
+        var session = learning.Session!.Value;
+        var dictionary = new WordDictionary(manualFile, learning);
+        word = new AutoLayoutWord(dictionary);
+        foreach (var invalid in new[] { "12345", "https://example", "abc@work", "aьc", "два слова", "id_foo",
+                     "aBcdEf", "слово1", "aa", "aaaaaaaa", "ghbdtn", "abc\0def", new string('а', 25) })
+            learning.Observe(invalid, session);
+        Expect(!learning.Status.HasData, "unsafe or unsuitable input discarded");
+        Expect(!word.CanLearn("привет,", true) && !word.CanLearn("git", false), "no known words");
+        Expect(word.CanLearn("Которадар!", true), "new punctuated word qualifies");
+        learning.Observe("Которадар!", session);
+        Check("rjnjhflfh", null);
+        learning.Observe("которадар", session);
+        Expect(learning.Status.Learned == 0, "two appearances below threshold");
+        Check("rjnjhflfh", null);
+    }
+    using (var learning = new LearnedWords(learnedFile, enabled: true))
+    {
+        word = new AutoLayoutWord(new WordDictionary(manualFile, learning));
+        var session = learning.Session!.Value;
+        learning.Observe("которадар,", session);
+        Expect(learning.Status.Learned == 1, "third occurrence across restart");
+        Check("rjnjhflfh", "которадар");
+        Check("Rjnjhflfh!", "Которадар!");
+        Check("rjnjhflfh", null, ru: true);
+        learning.Observe("catscope", session, manual: true);
+        Check("catscope", "catscope", ru: true);
+        Check("lf", null);
+        Expect(LearnedWords.Candidate("два слова ", manual: true) is null, "no learning from a selected phrase");
+        learning.Observe("да ", session, manual: true);
+        Check("lf", "да");
+        Check("lf.", "да.");
+        Check("(lf).", "(да).");
+        Check("LF", null);
+        Check("lf", null, ru: true);
+        learning.Observe("lf", session, manual: true);
+        Check("lf", null);
+        Check("lf", "lf", ru: true);
+        learning.Observe("ыйд", session, manual: true);
+        Check("sql", null);
+        learning.Enabled = false;
+        Expect(learning.Session is null, "paused");
+        learning.Observe("наклейкомат", session, manual: true);
+        Expect(!learning.Contains("наклейкомат"), "no learning while paused");
+        learning.Enabled = true;
+        learning.Observe("наклейкомат", session, manual: true);
+        Expect(!learning.Contains("наклейкомат"), "old session invalidated");
+        Check("rjnjhflfh", "которадар");
+    }
+    var encrypted = File.ReadAllBytes(learnedFile);
+    var profile = System.Security.Cryptography.ProtectedData.Unprotect(encrypted, null,
+        System.Security.Cryptography.DataProtectionScope.CurrentUser);
+    using (var doc = System.Text.Json.JsonDocument.Parse(profile))
+    {
+        var scores = doc.RootElement.GetProperty("Scores").EnumerateObject().ToArray();
+        Expect(scores.Length > 0 && scores.All(p => p.Name.Length == 64 && p.Name.All(char.IsAsciiHexDigit) &&
+            p.Value.GetByte() is >= 1 and <= 4), "only keyed identifiers and counters");
+    }
+    using (var learning = new LearnedWords(learnedFile, enabled: false))
+    {
+        word = new AutoLayoutWord(new WordDictionary(manualFile, learning));
+        Check("catscope", "catscope", ru: true);
+        Check("rjnjhflfh", "которадар");
+        learning.Enabled = true;
+        var session = learning.Session!.Value;
+        learning.Observe("наклейкомат", session);
+        learning.Forget();
+        learning.Observe("наклейкомат", session, manual: true);
+        Expect(!learning.Status.HasData, "reset cancels queued writes and prior sessions");
+        Check("rjnjhflfh", null);
+        Check("nu", "тг");
+        Check("dr", "вк");
+    }
+    Expect(!File.Exists(learnedFile) && File.ReadAllText(manualFile) == "+тг", "manual dictionary remains");
+    File.WriteAllText(learnedFile, "invalid");
+    using (var learning = new LearnedWords(learnedFile, true))
+    {
+        Expect(learning.Status.Error && learning.Session is null, "invalid profile fails closed");
+        word = new AutoLayoutWord(new WordDictionary(manualFile, learning));
+        Check("ghbdtn", "привет");
+    }
+    Expect(File.ReadAllText(learnedFile) == "invalid", "damaged file not overwritten");
+    var delayed = Path.Combine(dir.FullName, "retry.dat");
+    using (var learning = new LearnedWords(delayed, true))
+    {
+        using (File.Create(delayed + ".tmp"))
+        {
+            learning.Observe("которадар", learning.Session!.Value, manual: true);
+            Expect(SpinWait.SpinUntil(() => learning.Status.Error, 3000), "report locked temporary file");
+        }
+        Expect(SpinWait.SpinUntil(() => !learning.Status.Error && File.Exists(delayed), 5000),
+            "retry after temporary lock without additional input");
+    }
+    File.Delete(delayed);
+    File.Delete(delayed + ".tmp");
+}
+finally
+{
+    File.Delete(learnedFile);
+    File.Delete(manualFile);
+    dir.Delete();
+}
 
 Console.WriteLine($"AutoLayout: {passed}/{passed + failed}");
 return failed == 0 ? 0 : 1;

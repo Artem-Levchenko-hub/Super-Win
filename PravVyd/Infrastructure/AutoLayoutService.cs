@@ -17,12 +17,16 @@ public sealed class AutoLayoutService : IDisposable
     private IntPtr _hook;
     private volatile bool _enabled;
     private int _revision;
+    private int _inputRevision;
     private InputTarget _target;
     private uint? _start;
     private uint? _afterReplacement;
+    private int? _learningSession;
 
     public bool IsAvailable => _hook != IntPtr.Zero;
     internal Dispatcher HookDispatcher => _dispatcher;
+    internal LearnedWords? Learning { get; }
+    internal int InputRevision => Volatile.Read(ref _inputRevision);
 
     public bool Enabled
     {
@@ -38,6 +42,7 @@ public sealed class AutoLayoutService : IDisposable
     {
         Enabled = settings.AutoLayoutFix;
         _word = new AutoLayoutWord(dict);
+        Learning = dict.Learning;
         _proc = HookCallback;
 
         // Хук должен обслуживать свою очередь даже во время тяжёлого превью на UI-потоке.
@@ -64,16 +69,23 @@ public sealed class AutoLayoutService : IDisposable
     }
 
     // Даже клик внутри того же поля может перенести курсор. Сам буфер трогает только поток хука.
-    public void Invalidate() => Interlocked.Increment(ref _revision);
+    public void Invalidate()
+    {
+        Interlocked.Increment(ref _revision);
+        Interlocked.Increment(ref _inputRevision);
+    }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && Enabled && (int)wParam is NativeMethods.WM_KEYDOWN or NativeMethods.WM_SYSKEYDOWN)
+        if (nCode >= 0 && (int)wParam is NativeMethods.WM_KEYDOWN or NativeMethods.WM_SYSKEYDOWN)
         {
             try
             {
                 var injected = (Marshal.ReadInt32(lParam, 8) & NativeMethods.LLKHF_INJECTED) != 0;
-                if (injected || (int)wParam == NativeMethods.WM_SYSKEYDOWN)
+                // Отменяем ожидающую ручную вставку при новом вводе, в том числе при снятии выделения.
+                if (!injected)
+                    Interlocked.Increment(ref _inputRevision);
+                if (!Enabled || injected || (int)wParam == NativeMethods.WM_SYSKEYDOWN)
                 {
                     if (Marshal.ReadIntPtr(lParam, 16) != InputSimulator.ReplacementTag)
                         Reset();
@@ -95,6 +107,7 @@ public sealed class AutoLayoutService : IDisposable
         _word.Reset();
         _afterReplacement = null;
         _start = null;
+        _learningSession = null;
     }
 
     private bool OnKeyDown(int vk, bool shift, bool caps)
@@ -132,10 +145,10 @@ public sealed class AutoLayoutService : IDisposable
         {
             if (_word.IsEmpty)
             {
+                _learningSession = Learning?.Session;
                 if (target.IsEdit)
                     _start = pending ?? (NativeMethods.TryGetSelection(target.Focus, out var position, out _) ? position : null);
-                else
-                    _guard.Prepare();
+                _guard.Prepare();
             }
             _word.Append(vk, shift, caps);
         }
@@ -146,21 +159,35 @@ public sealed class AutoLayoutService : IDisposable
     {
         var russian = Language(target.Layout) == Russian;
         var replacement = _word.Suggest(russian);
-        var original = replacement is not null && !target.IsEdit ? _word.Original(russian) : null;
+        var original = _word.Original(russian);
         _word.Reset();
-        if (replacement is null || !TryGetHkl(russian ? English : Russian, out var layout))
+        if (original is null || (replacement is null &&
+            (_learningSession is null || !_word.CanLearn(original, russian))))
             return false;
 
-        // Поле с MaxLength или маской может принять лишь часть клавиш. Не стираем чужой текст.
+        // Даже нативный Edit может скрывать пароль без ES_PASSWORD (например, MaskedTextBox).
+        // Всегда проверяем защиту поля и фокус. Для обучения дополнительно сверяем само слово.
+        if (!_guard.Matches(original, verifyText: !target.IsEdit || replacement is null))
+            return false;
+        // При быстром вводе последнее WM_CHAR может ещё ждать в очереди. Проверяем позицию
+        // после UIA и непосредственно перед заменой. Поля с MaxLength могут принять лишь часть слова.
         if (target.IsEdit && (_start is null ||
             !NativeMethods.TryGetSelection(target.Focus, out var start, out var end) ||
-            start != end || start != _start + replacement.Length))
-            return false;
-        if (original is not null && !_guard.Matches(original))
+            start != end || start != _start + original.Length))
             return false;
 
+        // Считаем только проверенное слово, оставленное пользователем в исходной раскладке.
+        // Результаты автозамены и синтетические клавиши не обучают словарь.
+        if (replacement is null)
+        {
+            if (Enabled && target == InputTarget.Current(Volatile.Read(ref _revision)) && _learningSession is int session)
+                Learning?.Observe(original, session);
+            return false;
+        }
+
         // Не откладываем Backspace в очередь UI: к тому моменту курсор уже может быть в другом поле.
-        if (!Enabled || target != InputTarget.Current(Volatile.Read(ref _revision))
+        if (!TryGetHkl(russian ? English : Russian, out var layout)
+            || !Enabled || target != InputTarget.Current(Volatile.Read(ref _revision))
             || !InputSimulator.TryReplaceWord(replacement))
             return false;
 

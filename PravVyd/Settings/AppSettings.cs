@@ -25,4 +25,5 @@ public sealed class AppSettings
 
     /// <summary>Авто-исправление раскладки по пробелу (Punto-style).</summary>
     public bool AutoLayoutFix { get; set; } = true;
+    public bool LearnLayoutWords { get; set; }
 }

@@ -3,11 +3,12 @@ using System.Windows.Automation.Text;
 
 namespace PravVyd.Infrastructure;
 
-/// <summary>Проверка слова в редакторах без стандартного Win32 Edit (WPF, браузеры).</summary>
+/// <summary>Проверка активного элемента и слова перед курсором через UI Automation.</summary>
 internal sealed class TextInputGuard
 {
     private Task<int[]?>? _origin;
     private Task _pending = Task.CompletedTask;
+    private bool _firstCheck = true;
 
     // В браузере несколько полей ввода делят один HWND. Сравниваем также идентификатор
     // элемента, полученный при начале слова. Запросы к редактору исполняются вне хука.
@@ -31,25 +32,41 @@ internal sealed class TextInputGuard
         _pending = _origin;
     }
 
-    public bool Matches(string original)
+    public bool Matches(string original, bool verifyText)
+    {
+        // Для нативной замены позицию сверит EM_GETSEL. Не читаем диапазон через UIA дважды.
+        var query = verifyText ? MatchesAsync(original) : SameFieldAsync();
+        var timeout = _firstCheck ? 120 : 60;
+        _firstCheck = false;
+        return query.Wait(timeout) && query.Result;
+    }
+
+    public Task<bool> SameFieldAsync() => QueryAsync(null);
+
+    public Task<bool> MatchesAsync(string original) => QueryAsync(original);
+
+    private Task<bool> QueryAsync(string? original)
     {
         // Зависший редактор не должен блокировать клавиатуру и накапливать запросы.
         var origin = _origin;
         if (origin is null)
-            return false;
+            return Task.FromResult(false);
         var query = Task.Run(async () => await origin.ConfigureAwait(false) is { } id && Check(original, id));
         _pending = query;
-        return query.Wait(60) && query.Result;
+        return query;
     }
 
-    private static bool Check(string original, int[] id)
+    private static bool Check(string? original, int[] id)
     {
         try
         {
             var field = AutomationElement.FocusedElement;
             if (field is null || !Automation.Compare(id, field.GetRuntimeId())
-                || field.Current.IsPassword || !field.Current.IsEnabled
-                || !field.TryGetCurrentPattern(TextPattern.Pattern, out var pattern))
+                || field.Current.IsPassword || !field.Current.IsEnabled)
+                return false;
+            if (original is null)
+                return true;
+            if (!field.TryGetCurrentPattern(TextPattern.Pattern, out var pattern))
                 return false;
 
             var ranges = ((TextPattern)pattern).GetSelection();

@@ -21,10 +21,21 @@ public partial class App : Application
     private ShelfWindow _shelf = null!;
     private ShelfAutoShow _shelfAuto = null!;
     private AutoLayoutService _autoLayout = null!;
+    private LearnedWords _learning = null!;
+    private Mutex? _instance;
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        // У одного профиля Windows должен быть один владелец хуков и файла обучения.
+        using var user = System.Security.Principal.WindowsIdentity.GetCurrent();
+        _instance = new Mutex(false, @"Global\PravVyd." + user.User!.Value, out var first);
+        if (!first)
+        {
+            Shutdown();
+            return;
+        }
 
         _store = new SettingsStore();
         _settings = _store.Load();
@@ -38,7 +49,8 @@ public partial class App : Application
         _bubble = new BubbleWindow(_settings, _store, service);
 
         // Автоисправление, клики и Quick Look получают события отдельно от тяжёлого превью WPF.
-        _autoLayout = new AutoLayoutService(_settings, new WordDictionary(SettingsStore.PersonalWordsPath));
+        _learning = new LearnedWords(SettingsStore.LearnedWordsPath, _settings.LearnLayoutWords);
+        _autoLayout = new AutoLayoutService(_settings, new WordDictionary(SettingsStore.PersonalWordsPath, _learning));
 
         // панель появляется по выделению, а не висит постоянно
         _watcher = new SelectionWatcher(_autoLayout.HookDispatcher, _bubble.HitTestPhysical, _bubble.ShowNear, _bubble.HideBubble)
@@ -60,7 +72,8 @@ public partial class App : Application
         _ = new ScreenOcrService(_hotkeys, new ClipboardService(), _tray.Notify);
 
         // Ctrl+Alt+R — исправить раскладку выделенного текста
-        _ = new LayoutFixService(_hotkeys, new SelectionCapture(), new ClipboardService(), _tray.Notify);
+        _ = new LayoutFixService(_hotkeys, new SelectionCapture(), new ClipboardService(), _tray.Notify,
+            _learning, () => _autoLayout.InputRevision);
 
         // пробел в Проводнике на выбранном файле → мгновенное превью (Quick Look)
         _quicklook = new QuickLookService(_autoLayout.HookDispatcher);
@@ -81,7 +94,9 @@ public partial class App : Application
         _hotkeys?.Dispose();
         _watcher?.Dispose();
         _autoLayout?.Dispose();
+        _learning?.Dispose();
         _tray?.Dispose();
+        _instance?.Dispose();
         base.OnExit(e);
     }
 }

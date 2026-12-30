@@ -55,6 +55,8 @@ public sealed class TrayIcon : IDisposable
             _store.Save(_settings);
         };
         menu.Items.Add(autoLayoutItem);
+        if (_autoLayout.Learning is { } learning)
+            menu.Items.Add(CreateLearningMenu(learning));
 
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Выход", null, (_, _) => WpfApp.Current.Shutdown());
@@ -67,6 +69,64 @@ public sealed class TrayIcon : IDisposable
             ContextMenuStrip = menu,
         };
         _icon.DoubleClick += (_, _) => ToggleFeature();
+    }
+
+    private ToolStripMenuItem CreateLearningMenu(LearnedWords learning)
+    {
+        var menu = new ToolStripMenuItem("Личный словарь");
+        var toggle = new ToolStripMenuItem("Учиться при наборе и ручных исправлениях")
+        {
+            CheckOnClick = true, Checked = learning.Enabled,
+        };
+        var status = new ToolStripMenuItem { Enabled = false };
+        var forget = new ToolStripMenuItem("Забыть выученные слова…");
+        menu.DropDownItems.Add(toggle);
+        menu.DropDownItems.Add(status);
+        menu.DropDownItems.Add(new ToolStripSeparator());
+        menu.DropDownItems.Add(forget);
+        menu.DropDownOpening += (_, _) =>
+        {
+            var info = learning.Status;
+            status.Text = info.Error ? "Не удалось прочитать или сохранить словарь" : $"Выучено слов · {info.Learned}";
+            if (!info.Error && learning.Enabled && (!_autoLayout.Enabled || !_autoLayout.IsAvailable))
+                status.Text += " · обучение только по Ctrl+Alt+R";
+            forget.Enabled = info.HasData;
+        };
+        toggle.Click += (_, _) =>
+        {
+            _settings.LearnLayoutWords = toggle.Checked;
+            if (!toggle.Checked)
+                learning.Enabled = false;
+            try
+            {
+                _store.Save(_settings);
+                if (toggle.Checked)
+                    learning.Enabled = true;
+            }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+            {
+                Notify(toggle.Checked ? "Не удалось включить обучение." :
+                    "Обучение приостановлено. Настройка не сохранена для следующего запуска.");
+                _settings.LearnLayoutWords = toggle.Checked = false;
+            }
+        };
+        forget.Click += (_, _) =>
+        {
+            if (MessageBox.Show("Забыть выученные слова и счётчики повторений? Слова из personal-words.txt сохранятся.",
+                "Личный словарь", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                return;
+            try
+            {
+                learning.Forget();
+                Notify("Выученные слова и счётчики удалены.");
+            }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+            {
+                Notify("Не удалось очистить данные обучения.");
+            }
+        };
+        return menu;
     }
 
     private void ToggleFeature()

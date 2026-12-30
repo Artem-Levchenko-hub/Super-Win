@@ -8,8 +8,8 @@ public sealed class SelectionCapture
 {
     public async Task<string?> CaptureAsync()
     {
-        await TriggerCopyAsync();
-        return ReadText();
+        // Если копирования не было, прежнее содержимое буфера не является выделением.
+        return await TriggerCopyAsync() ? ReadText() : null;
     }
 
     public async Task<CapturedContent?> CaptureRichAsync()
@@ -18,7 +18,7 @@ public sealed class SelectionCapture
         return ReadRich();
     }
 
-    private static async Task TriggerCopyAsync()
+    private static async Task<bool> TriggerCopyAsync()
     {
         var before = NativeMethods.GetClipboardSequenceNumber();
         InputSimulator.SendCtrlC();
@@ -27,8 +27,9 @@ public sealed class SelectionCapture
         {
             await Task.Delay(20);
             if (NativeMethods.GetClipboardSequenceNumber() != before)
-                break;
+                return true;
         }
+        return false;
     }
 
     private static string? ReadText()

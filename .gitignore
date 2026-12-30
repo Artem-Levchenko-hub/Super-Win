@@ -3,6 +3,7 @@ bin/
 obj/
 *.user
 personal-words.txt
+learned-v1.dat*
 
 # IDE
 .vs/

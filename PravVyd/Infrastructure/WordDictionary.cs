@@ -26,8 +26,13 @@ public sealed class WordDictionary
         "javascript", "typescript", "vscode", "openai", "chatgpt",
     };
 
-    public WordDictionary(string? personalFile = null)
+    internal LearnedWords? Learning { get; }
+
+    public WordDictionary(string? personalFile = null) : this(personalFile, null) { }
+
+    internal WordDictionary(string? personalFile, LearnedWords? learning)
     {
+        Learning = learning;
         _en = Load("PravVyd.Resources.en_words.txt", russian: false);
         _ru = Load("PravVyd.Resources.ru_words.txt", russian: true);
         if (personalFile is not null)
@@ -35,7 +40,15 @@ public sealed class WordDictionary
     }
 
     // Исключения для коротких слов в переписке. Регистр важен для Dr., DR и DJ.
-    internal bool PreferRussian(string word) => _preferredRussianKeys.Contains(word);
+    internal bool PreferAlternative(string word, bool russian)
+    {
+        if (!russian && _preferredRussianKeys.Contains(word))
+            return true;
+        if (Learning is null || !word.All(char.IsLower) || ItTerms.Contains(word) || Learning.IsConfirmed(word))
+            return false;
+        var other = LayoutConverter.Convert(word);
+        return !(russian && _preferredRussianKeys.Contains(other)) && Learning.IsConfirmed(other);
+    }
 
     private void LoadPersonal(string path)
     {
@@ -72,10 +85,14 @@ public sealed class WordDictionary
     public bool IsEnglish(string word)
     {
         var w = Norm(word);
-        return _en.Contains(w) || ItTerms.Contains(w);
+        return _en.Contains(w) || ItTerms.Contains(w) || Learning?.Contains(w) == true;
     }
 
-    public bool IsRussian(string word) => _ru.Contains(NormRu(word));
+    public bool IsRussian(string word)
+    {
+        var w = NormRu(word);
+        return _ru.Contains(w) || Learning?.Contains(w) == true;
+    }
 
     private static string Norm(string w) => w.Trim().ToLowerInvariant();
 

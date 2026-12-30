@@ -11,7 +11,11 @@ internal sealed class AutoLayoutWord(WordDictionary dictionary)
     private int _length;
     public bool IsEmpty => _length == 0;
 
-    public string Original(bool russian) => new(russian ? _ru : _en, 0, _length);
+    public string? Original(bool russian) =>
+        _length is >= 2 and <= Limit ? new string(russian ? _ru : _en, 0, _length) : null;
+
+    public bool CanLearn(string input, bool russian) =>
+        LearnedWords.Candidate(input) is { } word && !Known(word, russian);
 
     public void Append(int vk, bool shift, bool caps)
     {
@@ -58,8 +62,15 @@ internal sealed class AutoLayoutWord(WordDictionary dictionary)
         if (end > start)
         {
             var original = new string(source, start, end - start);
-            if (Known(original, russian) && (russian || !dictionary.PreferRussian(original)))
-                return null;
+            if (Known(original, russian))
+            {
+                // При явном выборе меняем именно это слово. В «lf.» точка не должна
+                // превращать подтверждённое «да» в более длинное «даю».
+                if (!dictionary.PreferAlternative(original, russian) || !IsWord(target, start, end, !russian))
+                    return null;
+                return new string(source, 0, start) + new string(target, start, end - start)
+                    + new string(source, end, _length - end);
+            }
         }
 
         // Сначала ищем самое длинное чтение: в k.,k. обе точки означают «ю».

@@ -27,19 +27,20 @@ public sealed class ClipboardService
     }
 
     /// <summary>Кладёт распознанный текст (OCR) в буфер как обычный текст.</summary>
-    public void SetText(string text)
+    public bool SetText(string text)
     {
         for (var attempt = 0; attempt < 5; attempt++)
         {
             try
             {
                 Clipboard.SetText(text);
-                return;
+                return true;
             }
             catch (COMException)
             {
                 Thread.Sleep(60);
             }
         }
+        return false;
     }
 }
