@@ -1,0 +1,68 @@
+"""Pack only the CPU masked-word model. No remote code, pickle, downloads or training data."""
+from hashlib import sha256
+from pathlib import Path
+import json
+import struct
+import sys
+
+import numpy as np
+
+# cointegrated/rubert-tiny, MIT, revision 5441c5ea8026d4f6d7505ec004845409f1259fb1
+def source(folder, name, expected):
+    raw = (folder / name).read_bytes()
+    if sha256(raw).hexdigest() != expected:
+        raise ValueError(f"Unexpected source: {name}")
+    return raw
+
+
+def pack(folder, target):
+    raw = source(folder, "model.safetensors",
+                 "69a21c123d486ce14f4d466a4a8966cd96c40d05e1fd961acd3e1373d1637e6a")
+    vocab = source(folder, "vocab.txt",
+                   "f23c30b6a1f1b21926ef659a07c1bfaddd2fce80fbfd388226c5c10a0b8d80be")
+    start = 8 + int.from_bytes(raw[:8], "little")
+    tensors = json.loads(raw[8:start])
+
+    def tensor(name):
+        entry = tensors[name]
+        first, last = entry["data_offsets"]
+        if entry["dtype"] != "F32":
+            raise ValueError(name)
+        return np.frombuffer(raw, "<f4", (last - first) // 4, start + first).reshape(entry["shape"])
+
+    def matrix(name):
+        weights = tensor(name)
+        scales = np.maximum(np.max(np.abs(weights), axis=1), 1e-12) / np.float32(127)
+        quantized = np.rint(weights / scales[:, None]).clip(-127, 127).astype("i1")
+        out.write(scales.astype("<f4").tobytes())
+        out.write(quantized.tobytes())
+
+    def layer(name):
+        if name.endswith("LayerNorm"):
+            out.write(tensor(name + ".weight").tobytes())
+        else:
+            matrix(name + ".weight")
+        out.write(tensor(name + ".bias").tobytes())
+
+    with target.open("wb") as out:
+        out.write(b"PVB1")
+        out.write(struct.pack("<i", len(vocab)))
+        out.write(vocab)
+        matrix("bert.embeddings.word_embeddings.weight")
+        out.write(tensor("cls.predictions.bias").tobytes())
+        position = tensor("bert.embeddings.position_embeddings.weight")[:48]
+        token_type = tensor("bert.embeddings.token_type_embeddings.weight")[0]
+        out.write((position + token_type).astype("<f4").tobytes())
+        layer("bert.embeddings.LayerNorm")
+        for i in range(3):
+            for part in ("attention.self.query", "attention.self.key", "attention.self.value",
+                         "attention.output.dense", "attention.output.LayerNorm",
+                         "intermediate.dense", "output.dense", "output.LayerNorm"):
+                layer(f"bert.encoder.layer.{i}.{part}")
+        layer("cls.predictions.transform.dense")
+        layer("cls.predictions.transform.LayerNorm")
+    print(target.name, target.stat().st_size, sha256(target.read_bytes()).hexdigest())
+
+
+if __name__ == "__main__":
+    pack(Path(sys.argv[1]), Path(__file__).resolve().parents[1] / "PravVyd/Resources/ru-en.pvb")

@@ -207,6 +207,9 @@ internal static class NativeMethods
 
     // --- Авто-исправление раскладки (Punto-style): Unicode-ввод, Backspace, переключение раскладки ---
     public const uint KEYEVENTF_UNICODE = 0x0004;
+    public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+    public const ushort VK_LEFT = 0x25;
+    public const ushort VK_RIGHT = 0x27;
     public const ushort VK_BACK = 0x08;
     public const int VK_SHIFT = 0x10;
     public const int VK_MENU = 0x12;
@@ -229,6 +232,28 @@ internal static class NativeMethods
     [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
     private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, out uint start, out uint end,
         uint flags, uint timeout, out UIntPtr result);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+    private static extern IntPtr QueryEdit(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam,
+        uint flags, uint timeout, out UIntPtr result);
+
+    public static bool CanApplyWriting(IntPtr hwnd, int growth)
+    {
+        const uint getLimit = 0x00D5, getLength = 0x000E;
+        const uint flags = SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT;
+        if (QueryEdit(hwnd, getLimit, 0, 0, flags, 15, out var limit) == IntPtr.Zero)
+            return false;
+        // MaskedTextBox выглядит как обычный WinForms EDIT, но игнорирует EM_LIMITTEXT
+        // и не принимает произвольную пунктуацию даже при равной длине замены.
+        // Для WinForms EDIT допускаем только стандартный лимит TextBox.
+        var name = new StringBuilder(128);
+        if (GetClassName(hwnd, name, name.Capacity) == 0 ||
+            name.ToString().StartsWith("WindowsForms10.EDIT.", StringComparison.OrdinalIgnoreCase) &&
+            limit.ToUInt64() != 32767)
+            return false;
+        return growth <= 0 || QueryEdit(hwnd, getLength, 0, 0, flags, 15, out var length) != IntPtr.Zero &&
+            length.ToUInt64() + (uint)growth + 1 <= limit.ToUInt64();
+    }
 
     // Запрашиваем только границы выделения. Не читаем текст поля и не ждём зависший редактор.
     public static bool TryGetSelection(IntPtr hwnd, out uint start, out uint end) =>

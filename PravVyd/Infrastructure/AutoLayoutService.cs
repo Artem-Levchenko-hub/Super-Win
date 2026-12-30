@@ -32,6 +32,7 @@ public sealed class AutoLayoutService : IDisposable
     public bool IsAvailable => _hook != IntPtr.Zero;
     internal Dispatcher HookDispatcher => _dispatcher;
     internal LearnedWords? Learning { get; }
+    internal WritingAssistant Writing { get; }
     internal int InputRevision => Volatile.Read(ref _inputRevision);
 
     public bool Enabled
@@ -49,6 +50,7 @@ public sealed class AutoLayoutService : IDisposable
         Enabled = settings.AutoLayoutFix;
         _dictionary = dict;
         _word = new AutoLayoutWord(dict);
+        Writing = new WritingAssistant(dict, settings.Writing);
         Learning = dict.Learning;
         _proc = HookCallback;
 
@@ -114,6 +116,7 @@ public sealed class AutoLayoutService : IDisposable
     private void ClearPhrase()
     {
         _phrase.Reset();
+        Writing.Clear();
         _expiry.Stop();
         _deferred = null;
         _continuation = null;
@@ -172,13 +175,18 @@ public sealed class AutoLayoutService : IDisposable
                 {
                     _start = pending ?? (NativeMethods.TryGetSelection(target.Focus, out var position, out _) ? position : null);
                     // Редактор мог переставить курсор программно к другому вхождению тех же слов.
-                    if ((_deferred is not null || _phrase.Prefix.Length > 0)
+                    if ((_deferred is not null || _phrase.Prefix.Length > 0 || Writing.HasContext)
                         && (_start is null || _start != _continuation))
                         ClearPhrase();
                 }
                 _guard.Prepare();
             }
             _word.Append(vk, shift, caps);
+            if (Writing.NeedsRightContext)
+            {
+                var russian = Language(target.Layout) == Russian;
+                Writing.Preview(_word.Original(russian), russian, _guard.ReadyField);
+            }
         }
         return false;
     }
@@ -220,27 +228,34 @@ public sealed class AutoLayoutService : IDisposable
         }
 
         var alternative = direct is null ? _dictionary.InContext(original, russian) : null;
-        if (alternative is { } candidate && _phrase.Prefix.Length == 0)
+        var edit = _phrase.Prefix.Length == 0
+            ? Writing.Plan(original, russian, direct, _guard.ReadyField) : null;
+        if (edit is null && alternative is { } candidate && _phrase.Prefix.Length == 0)
         {
             // Одного спорного слова недостаточно для замены. Первый пробел пропускаем сразу.
+            Writing.Clear();
             Defer(original, candidate, _guard.Origin);
             return false;
         }
-        var learn = direct is null && alternative is null && _learningSession is not null &&
+        var learn = edit is null && direct is null && alternative is null && _learningSession is not null &&
             _word.CanLearn(original, russian);
-        if (direct is null && alternative is null && !learn)
+        if (edit is null && direct is null && alternative is null && !learn)
         {
             // Для обычного слова достаточно фоновой проверки поля. Не задерживаем пробел.
             _phrase.Resolve(original, null, null, _guard.ReadyField, prefixMatches: true);
-            if (_phrase.Field is not null)
+            Writing.Remember(original, russian, _guard.ReadyField);
+            _continuation = _start + (uint)original.Length + 1;
+            if (_phrase.Field is not null || Writing.HasContext)
                 _expiry.Start();
             return false;
         }
 
         // Даже нативный Edit может скрывать пароль без ES_PASSWORD (например, MaskedTextBox).
         // Всегда проверяем защиту поля и фокус. Для обучения дополнительно сверяем само слово.
-        var match = _guard.Verify(original, !target.IsEdit || direct is null,
-            learn ? "" : _phrase.Prefix, _phrase.Field, out var delayed);
+        var prefix = edit is { } proposed ? proposed.Before[..^original.Length] : learn ? "" : _phrase.Prefix;
+        var priorField = edit is not null ? Writing.Field : _phrase.Field;
+        var match = _guard.Verify(original, edit is not null || !target.IsEdit || direct is null,
+            prefix, priorField, out var delayed);
         if (match.Field is null)
         {
             ClearPhrase();
@@ -256,15 +271,25 @@ public sealed class AutoLayoutService : IDisposable
             !NativeMethods.TryGetSelection(target.Focus, out var start, out var end) ||
             start != end || start != _start + original.Length))
         {
-            _phrase.Reset();
+            ClearPhrase();
             return false;
+        }
+
+        if (edit is { } correction)
+        {
+            if (match.PrefixMatches && (prefix.Length == 0 || match.Field.AsSpan().SequenceEqual(priorField)))
+                return ApplyWriting(target, correction, match.Field, original.Length, russian);
+            ClearPhrase();
+            if (direct is null) return false;
         }
 
         var replacement = _phrase.Resolve(original, direct, alternative, match.Field, match.PrefixMatches);
         if (replacement is null)
         {
             _continuation = target.IsEdit ? _start + (uint)original.Length + 1 : null;
-            if (_phrase.Field is not null)
+            if (alternative is null) Writing.Remember(original, russian, match.Field);
+            else Writing.Clear();
+            if (_phrase.Field is not null || Writing.HasContext)
                 _expiry.Start();
             // Не обучаем словарь на сомнительном вводе и автозаменах.
             if (learn && Enabled && target == InputTarget.Current(Volatile.Read(ref _revision)) && _learningSession is int session)
@@ -285,6 +310,33 @@ public sealed class AutoLayoutService : IDisposable
         // _start — начало последнего слова, длина уже набранного префикса не меняется.
         _afterReplacement = target.IsEdit ? _start + (uint)original.Length + 1 : null;
         NativeMethods.PostMessage(target.Focus, NativeMethods.WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, layout);
+        _continuation = _afterReplacement;
+        Writing.Remember(replacement, !russian, match.Field, restart: true);
+        if (Writing.HasContext) _expiry.Start();
+        return true;
+    }
+
+    private bool ApplyWriting(InputTarget target, WritingEdit edit, int[] field, int typed, bool russian)
+    {
+        int offset = edit.Start;
+        int growth = edit.After.Length - edit.Before.Length;
+        ClearPhrase();
+        if (growth > 0 && !edit.IsSingleInsertion(offset) ||
+            target.IsEdit && !NativeMethods.CanApplyWriting(target.Focus, growth) ||
+            !Enabled || Writing.Mode == WritingMode.Off || target != InputTarget.Current(Volatile.Read(ref _revision)))
+            return false;
+
+        int suffix = edit.Before.Length - offset;
+        bool sent = growth > 0
+            ? InputSimulator.TryInsertBeforeSuffix(edit.After[offset], suffix)
+            : InputSimulator.TryReplaceWord(edit.After[offset..], suffix);
+        if (!sent)
+            return false;
+
+        _afterReplacement = target.IsEdit ? (uint)((long)_start!.Value + typed + growth + 1) : null;
+        _continuation = _afterReplacement;
+        Writing.Applied(edit.After, russian, field);
+        if (Writing.HasContext) _expiry.Start();
         return true;
     }
 
@@ -342,6 +394,7 @@ public sealed class AutoLayoutService : IDisposable
     public void Dispose()
     {
         Enabled = false;
+        Writing.Dispose();
         _dispatcher.BeginInvokeShutdown(DispatcherPriority.Send);
     }
 }

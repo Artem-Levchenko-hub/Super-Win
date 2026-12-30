@@ -26,4 +26,7 @@ public sealed class AppSettings
     /// <summary>Авто-исправление раскладки по пробелу (Punto-style).</summary>
     public bool AutoLayoutFix { get; set; } = true;
     public bool LearnLayoutWords { get; set; }
+    public WritingMode Writing { get; set; } = WritingMode.Economy;
 }
+
+public enum WritingMode { Off, Economy, Extended }

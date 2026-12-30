@@ -12,12 +12,15 @@ public static class InputSimulator
     public static void SendCtrlV() => SendCtrlCombo(NativeMethods.VK_V);
 
     /// <summary>Одна очередь ввода: между удалением, словом и пробелом не вклинится следующая буква.</summary>
-    public static bool TryReplaceWord(string replacement)
+    public static bool TryReplaceWord(string replacement, int? removeCount = null)
     {
-        // Каждая клавиша в обеих поддерживаемых раскладках даёт ровно один символ.
-        var inputs = new NativeMethods.INPUT[replacement.Length * 4 + 2];
+        // При правке орфографии и запятых длина исходного фрагмента может отличаться.
+        var remove = removeCount ?? replacement.Length;
+        if (remove is < 0 or > 64 || replacement.Length > 72)
+            return false;
+        var inputs = new NativeMethods.INPUT[(remove + replacement.Length + 1) * 2];
         var pos = 0;
-        for (int i = 0; i < replacement.Length; i++)
+        for (int i = 0; i < remove; i++)
         {
             inputs[pos++] = Key(NativeMethods.VK_BACK, keyUp: false, ReplacementTag);
             inputs[pos++] = Key(NativeMethods.VK_BACK, keyUp: true, ReplacementTag);
@@ -33,6 +36,27 @@ public static class InputSimulator
         // Если Windows заблокировала ввод, отдаём исходный пробел приложению.
         var sent = NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
         return sent >= inputs.Length - 1;
+    }
+
+    // В полях с маской и браузерах лимит может быть недоступен. Не удаляем хвост,
+    // чтобы отказ редактора принять ещё один символ не уничтожал уже набранные буквы.
+    internal static bool TryInsertBeforeSuffix(char insert, int suffix)
+    {
+        if (suffix is < 0 or > 64) return false;
+        var inputs = new NativeMethods.INPUT[4 * suffix + 4];
+        int pos = 0;
+        void Press(ushort vk)
+        {
+            inputs[pos++] = Key(vk, false, ReplacementTag);
+            inputs[pos++] = Key(vk, true, ReplacementTag);
+        }
+        for (int i = 0; i < suffix; i++) Press(NativeMethods.VK_LEFT);
+        inputs[pos++] = UnicodeKey(insert, false);
+        inputs[pos++] = UnicodeKey(insert, true);
+        for (int i = 0; i < suffix; i++) Press(NativeMethods.VK_RIGHT);
+        Press(NativeMethods.VK_SPACE);
+        return NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>())
+            >= inputs.Length - 1;
     }
 
     private static NativeMethods.INPUT UnicodeKey(char ch, bool keyUp) => new()
@@ -75,7 +99,8 @@ public static class InputSimulator
             ki = new NativeMethods.KEYBDINPUT
             {
                 wVk = vk,
-                dwFlags = keyUp ? NativeMethods.KEYEVENTF_KEYUP : 0,
+                dwFlags = (keyUp ? NativeMethods.KEYEVENTF_KEYUP : 0) |
+                    (vk is NativeMethods.VK_LEFT or NativeMethods.VK_RIGHT ? NativeMethods.KEYEVENTF_EXTENDEDKEY : 0),
                 dwExtraInfo = tag,
             },
         },

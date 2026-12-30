@@ -362,5 +362,7 @@ finally
     dir.Delete();
 }
 
+WritingRulesTests.Run(Expect);
+NeuralTests.Run(standard, Expect);
 Console.WriteLine($"AutoLayout: {passed}/{passed + failed}");
 return failed == 0 ? 0 : 1;

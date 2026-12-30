@@ -55,6 +55,7 @@ public sealed class TrayIcon : IDisposable
             _store.Save(_settings);
         };
         menu.Items.Add(autoLayoutItem);
+        menu.Items.Add(CreateWritingMenu());
         if (_autoLayout.Learning is { } learning)
             menu.Items.Add(CreateLearningMenu(learning));
 
@@ -69,6 +70,48 @@ public sealed class TrayIcon : IDisposable
             ContextMenuStrip = menu,
         };
         _icon.DoubleClick += (_, _) => ToggleFeature();
+    }
+
+    private ToolStripMenuItem CreateWritingMenu()
+    {
+        var menu = new ToolStripMenuItem("Помощь при наборе");
+        var writer = _autoLayout.Writing;
+        var modes = new[]
+        {
+            (WritingMode.Economy, "Экономный · короткие фразы"),
+            (WritingMode.Extended, "Расширенный · длинные фразы и грамматика"),
+            (WritingMode.Off, "Только раскладка")
+        };
+        foreach (var (mode, label) in modes)
+        {
+            var item = new ToolStripMenuItem(label) { Tag = mode };
+            item.Click += (_, _) =>
+            {
+                _settings.Writing = mode;
+                writer.Mode = mode;
+                _autoLayout.Invalidate();
+                try { _store.Save(_settings); }
+                catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+                {
+                    Notify("Режим изменён до перезапуска. Не удалось сохранить настройки.");
+                }
+            };
+            menu.DropDownItems.Add(item);
+        }
+        menu.DropDownItems.Add(new ToolStripSeparator());
+        var status = new ToolStripMenuItem { Enabled = false };
+        menu.DropDownItems.Add(status);
+        menu.DropDownOpening += (_, _) =>
+        {
+            foreach (var item in menu.DropDownItems.OfType<ToolStripMenuItem>())
+                item.Checked = item.Tag is WritingMode mode && mode == writer.Mode;
+            status.Text = !_autoLayout.Enabled || !_autoLayout.IsAvailable ? "Автоисправление выключено" :
+                writer.Mode == WritingMode.Off ? "Проверка письма выключена" :
+                writer.Failed ? "Модель недоступна · работают правила" :
+                writer.Loaded ? $"Локальная модель · исправлений за сеанс {writer.Corrections}" :
+                "Локальная модель · запуск при наборе";
+        };
+        return menu;
     }
 
     private ToolStripMenuItem CreateLearningMenu(LearnedWords learning)
