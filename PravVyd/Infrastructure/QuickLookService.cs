@@ -14,19 +14,20 @@ public sealed class QuickLookService : IDisposable
     private readonly Dispatcher _dispatcher;
     private IntPtr _hook;
     private PreviewWindow? _preview;
-    private bool _spaceHeld;
+    private volatile bool _spaceHeld;
 
-    public QuickLookService()
+    public QuickLookService(Dispatcher hookDispatcher)
     {
         _dispatcher = Application.Current.Dispatcher;
         _proc = HookCallback;
-        _hook = NativeMethods.SetWindowsHookEx(
-            NativeMethods.WH_KEYBOARD_LL, _proc, NativeMethods.GetModuleHandle(null), 0);
+        _hook = hookDispatcher.Invoke(() => NativeMethods.SetWindowsHookEx(
+            NativeMethods.WH_KEYBOARD_LL, _proc, NativeMethods.GetModuleHandle(null), 0));
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && Marshal.ReadInt32(lParam) == NativeMethods.VK_SPACE)
+        if (nCode >= 0 && Marshal.ReadInt32(lParam) == NativeMethods.VK_SPACE
+            && Marshal.ReadIntPtr(lParam, 16) != InputSimulator.ReplacementTag)
         {
             var message = wParam.ToInt32();
             try
@@ -56,8 +57,12 @@ public sealed class QuickLookService : IDisposable
         if (!IsExplorer(foreground) && !IsDesktop(foreground))
             return false;
 
+        // При переименовании, поиске и редактировании пути пробел принадлежит полю ввода.
+        if (NativeMethods.TryGetForegroundInfo(out var info) && info.hwndCaret != IntPtr.Zero)
+            return false;
+
         _spaceHeld = true;
-        _dispatcher.BeginInvoke(OpenFromSelection);
+        _dispatcher.BeginInvoke(() => OpenFromSelection(foreground));
         return true;
     }
 
@@ -71,13 +76,14 @@ public sealed class QuickLookService : IDisposable
         return true;
     }
 
-    private void OpenFromSelection()
+    private void OpenFromSelection(IntPtr foreground)
     {
-        var foreground = NativeMethods.GetForegroundWindow();
+        if (!_spaceHeld || NativeMethods.GetForegroundWindow() != foreground)
+            return;
         var path = IsDesktop(foreground)
             ? ExplorerSelection.GetDesktopSelectedFile()
             : ExplorerSelection.GetSelectedFile(foreground);
-        if (path is null)
+        if (path is null || !_spaceHeld || NativeMethods.GetForegroundWindow() != foreground)
             return;
 
         ClosePreview();

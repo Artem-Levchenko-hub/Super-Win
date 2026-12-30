@@ -23,55 +23,64 @@ public sealed class SelectionWatcher : IDisposable
     private bool _hasDown;
 
     public bool Enabled { get; set; } = true;
+    public event Action? PointerPressed;
 
-    public SelectionWatcher(Func<int, int, bool> insidePill, Action<int, int> onSelection, Action onDismiss)
+    public SelectionWatcher(Dispatcher hookDispatcher, Func<int, int, bool> insidePill,
+        Action<int, int> onSelection, Action onDismiss)
     {
         _insidePill = insidePill;
         _onSelection = onSelection;
         _onDismiss = onDismiss;
         _dispatcher = Application.Current.Dispatcher;
         _proc = HookCallback;
-        _hook = NativeMethods.SetWindowsHookEx(
-            NativeMethods.WH_MOUSE_LL, _proc, NativeMethods.GetModuleHandle(null), 0);
+        _hook = hookDispatcher.Invoke(() => NativeMethods.SetWindowsHookEx(
+            NativeMethods.WH_MOUSE_LL, _proc, NativeMethods.GetModuleHandle(null), 0));
     }
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && Enabled)
+        if (nCode >= 0)
         {
             var message = (int)wParam;
+            if (message is NativeMethods.WM_LBUTTONDOWN or NativeMethods.WM_RBUTTONDOWN
+                or NativeMethods.WM_MBUTTONDOWN or NativeMethods.WM_XBUTTONDOWN)
+                PointerPressed?.Invoke();
 
-            if (message == NativeMethods.WM_LBUTTONDOWN)
+            if (message is NativeMethods.WM_LBUTTONDOWN or NativeMethods.WM_LBUTTONUP)
             {
                 var pt = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam).pt;
-                _downX = pt.x;
-                _downY = pt.y;
-                _hasDown = true;
-                _downInside = _insidePill(pt.x, pt.y);
-
-                if (!_downInside)
-                    _dispatcher.BeginInvoke(_onDismiss);
-            }
-            else if (message == NativeMethods.WM_LBUTTONUP && _hasDown)
-            {
-                _hasDown = false;
-                var pt = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam).pt;
-
-                if (!_downInside)
-                {
-                    var dx = pt.x - _downX;
-                    var dy = pt.y - _downY;
-                    if (dx * dx + dy * dy >= DragThresholdSquaredPx)
-                    {
-                        int x = pt.x;
-                        int y = pt.y;
-                        _dispatcher.BeginInvoke(() => _onSelection(x, y));
-                    }
-                }
+                _dispatcher.BeginInvoke(() => HandleSelection(message, pt.x, pt.y));
             }
         }
 
         return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
+    }
+
+    // Проверка попадания в панель и весь жест остаются на UI-потоке WPF.
+    private void HandleSelection(int message, int x, int y)
+    {
+        if (!Enabled)
+        {
+            _hasDown = false;
+            return;
+        }
+        if (message == NativeMethods.WM_LBUTTONDOWN)
+        {
+            _downX = x;
+            _downY = y;
+            _downInside = _insidePill(x, y);
+            _hasDown = true;
+            if (!_downInside)
+                _onDismiss();
+        }
+        else if (_hasDown)
+        {
+            _hasDown = false;
+            var dx = x - _downX;
+            var dy = y - _downY;
+            if (!_downInside && dx * dx + dy * dy >= DragThresholdSquaredPx)
+                _onSelection(x, y);
+        }
     }
 
     public void Dispose()

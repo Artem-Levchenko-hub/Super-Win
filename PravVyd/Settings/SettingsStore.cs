@@ -10,6 +10,7 @@ public sealed class SettingsStore
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PravVyd");
 
     private static readonly string FilePath = Path.Combine(Dir, "settings.json");
+    internal static string PersonalWordsPath => Path.Combine(Dir, "personal-words.txt");
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 

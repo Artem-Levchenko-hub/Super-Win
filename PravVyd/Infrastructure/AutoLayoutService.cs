@@ -1,215 +1,232 @@
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Windows;
 using System.Windows.Threading;
 using PravVyd.Settings;
 
 namespace PravVyd.Infrastructure;
 
-/// <summary>Полная авто-раскладка (Punto-style, на словарях). По пробелу проверяет по словарям EN/RU,
-/// в какой раскладке набранное слово реально существует, и при ошибке заменяет текст + переключает язык.
-/// Работает в ОБЕ стороны: ghbdtn→привет (EN→RU) и руддщ→hello (RU→EN). IT-термины (sql, html) не трогает.
-/// Если слова нет ни в одном словаре — НЕ трогаем (имена, переменные, пароли остаются как есть).</summary>
+/// <summary>Исправляет текущее слово по пробелу и запрашивает смену раскладки у поля ввода.</summary>
 public sealed class AutoLayoutService : IDisposable
 {
-    private const int LangEnglish = 0x09;
-    private const int LangRussian = 0x19;
-    private const int MaxWord = 40;
-
+    private const int English = 0x09;
+    private const int Russian = 0x19;
     private readonly NativeMethods.LowLevelKeyboardProc _proc;
     private readonly Dispatcher _dispatcher;
-    private readonly WordDictionary _dict;
-    private readonly StringBuilder _keys = new(); // латинское представление физических клавиш (QWERTY)
+    private readonly AutoLayoutWord _word;
+    private readonly TextInputGuard _guard = new();
     private IntPtr _hook;
+    private volatile bool _enabled;
+    private int _revision;
+    private InputTarget _target;
+    private uint? _start;
+    private uint? _afterReplacement;
 
-    public bool Enabled { get; set; }
+    public bool IsAvailable => _hook != IntPtr.Zero;
+    internal Dispatcher HookDispatcher => _dispatcher;
+
+    public bool Enabled
+    {
+        get => _enabled;
+        set
+        {
+            Invalidate();
+            _enabled = value;
+        }
+    }
 
     public AutoLayoutService(AppSettings settings, WordDictionary dict)
     {
         Enabled = settings.AutoLayoutFix;
-        _dict = dict;
-        _dispatcher = Application.Current.Dispatcher;
+        _word = new AutoLayoutWord(dict);
         _proc = HookCallback;
-        _hook = NativeMethods.SetWindowsHookEx(
-            NativeMethods.WH_KEYBOARD_LL, _proc, NativeMethods.GetModuleHandle(null), 0);
+
+        // Хук должен обслуживать свою очередь даже во время тяжёлого превью на UI-потоке.
+        var ready = new TaskCompletionSource<Dispatcher>();
+        var thread = new Thread(() =>
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            _hook = NativeMethods.SetWindowsHookEx(
+                NativeMethods.WH_KEYBOARD_LL, _proc, NativeMethods.GetModuleHandle(null), 0);
+            ready.SetResult(dispatcher);
+            try
+            {
+                Dispatcher.Run();
+            }
+            finally
+            {
+                if (_hook != IntPtr.Zero)
+                    NativeMethods.UnhookWindowsHookEx(_hook);
+            }
+        }) { IsBackground = true, Name = "AutoLayout" };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        _dispatcher = ready.Task.GetAwaiter().GetResult();
     }
+
+    // Даже клик внутри того же поля может перенести курсор. Сам буфер трогает только поток хука.
+    public void Invalidate() => Interlocked.Increment(ref _revision);
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && Enabled && wParam.ToInt32() == NativeMethods.WM_KEYDOWN)
+        if (nCode >= 0 && Enabled && (int)wParam is NativeMethods.WM_KEYDOWN or NativeMethods.WM_SYSKEYDOWN)
         {
             try
             {
-                // свой синтетический ввод (Backspace/Unicode/пробел) помечен INJECTED — не буферим и не глотаем
-                var flags = Marshal.ReadInt32(lParam, 8);
-                if ((flags & NativeMethods.LLKHF_INJECTED) == 0 && OnKeyDown(Marshal.ReadInt32(lParam)))
-                    return new IntPtr(1); // проглотить пробел — заменим слово сами
+                var injected = (Marshal.ReadInt32(lParam, 8) & NativeMethods.LLKHF_INJECTED) != 0;
+                if (injected || (int)wParam == NativeMethods.WM_SYSKEYDOWN)
+                {
+                    if (Marshal.ReadIntPtr(lParam, 16) != InputSimulator.ReplacementTag)
+                        Reset();
+                }
+                else if (OnKeyDown(Marshal.ReadInt32(lParam), Held(NativeMethods.VK_SHIFT),
+                             (NativeMethods.GetKeyState(NativeMethods.VK_CAPITAL) & 1) != 0))
+                    return new IntPtr(1);
             }
             catch
             {
-                // никогда не ломаем ввод глобально из-за ошибки замены
+                Reset();
             }
         }
-
         return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
     }
 
-    /// <returns>true → проглотить клавишу (только пробел, запускающий замену).</returns>
-    private bool OnKeyDown(int vk)
+    private void Reset()
     {
-        // физ. клавиша-буква (A–Z + OEM-клавиши с рус. буквами э х ъ ж б ю ё): копим латинское представление
-        if (TryLetterChar(vk, out var ch))
+        _word.Reset();
+        _afterReplacement = null;
+        _start = null;
+    }
+
+    private bool OnKeyDown(int vk, bool shift, bool caps)
+    {
+        if (vk is NativeMethods.VK_SHIFT or NativeMethods.VK_LSHIFT or NativeMethods.VK_RSHIFT
+            or NativeMethods.VK_CAPITAL)
+            return false;
+
+        if (Held(NativeMethods.VK_CONTROL) || Held(NativeMethods.VK_MENU)
+            || Held(NativeMethods.VK_LWIN) || Held(NativeMethods.VK_RWIN)
+            || (shift && vk == NativeMethods.VK_SPACE)
+            || vk is not (NativeMethods.VK_BACK or NativeMethods.VK_SPACE
+                or >= 0x30 and <= 0x5A or >= 0x60 and <= 0x6F or >= 0xBA and <= 0xE2))
         {
-            if (CurrentLang() is LangEnglish or LangRussian && _keys.Length < MaxWord)
-                _keys.Append(ch);
-            else
-                _keys.Clear();
+            Reset();
             return false;
         }
 
-        // Backspace — правим буфер, слово не сбрасываем
+        var target = InputTarget.Current(Volatile.Read(ref _revision));
+        if (target != _target)
+        {
+            Reset();
+            _target = target;
+        }
+        if (target == default)
+            return false;
+
+        var pending = _afterReplacement;
+        _afterReplacement = null;
         if (vk == NativeMethods.VK_BACK)
+            _word.Backspace();
+        else if (vk == NativeMethods.VK_SPACE)
+            return TryCorrect(target);
+        else
         {
-            if (_keys.Length > 0)
-                _keys.Remove(_keys.Length - 1, 1);
-            return false;
+            if (_word.IsEmpty)
+            {
+                if (target.IsEdit)
+                    _start = pending ?? (NativeMethods.TryGetSelection(target.Focus, out var position, out _) ? position : null);
+                else
+                    _guard.Prepare();
+            }
+            _word.Append(vk, shift, caps);
         }
-
-        // Пробел — граница слова: решаем, менять ли раскладку
-        if (vk == NativeMethods.VK_SPACE)
-        {
-            var keys = _keys.ToString();
-            _keys.Clear();
-            return TryFixOnSpace(keys);
-        }
-
-        // любая другая клавиша (цифра, пунктуация, навигация) — конец слова
-        _keys.Clear();
         return false;
     }
 
-    /// <returns>true → проглотить пробел (замена запущена, пробел отправим сами после неё).</returns>
-    private bool TryFixOnSpace(string keys)
+    private bool TryCorrect(InputTarget target)
     {
-        if (keys.Length < 2)
+        var russian = Language(target.Layout) == Russian;
+        var replacement = _word.Suggest(russian);
+        var original = replacement is not null && !target.IsEdit ? _word.Original(russian) : null;
+        _word.Reset();
+        if (replacement is null || !TryGetHkl(russian ? English : Russian, out var layout))
             return false;
 
-        var lang = CurrentLang();
-        var latin = keys;                          // англ. чтение (как на QWERTY)
-        var cyr = LayoutConverter.Convert(keys);   // рус. чтение (ЙЦУКЕН)
-
-        if (lang == LangEnglish)
-        {
-            // на экране latin. Реальное англ. слово / IT-термин — не трогаем
-            if (_dict.IsEnglish(latin))
-                return false;
-            // не английское, но рус. чтение — реальное слово → набрано не в той раскладке
-            if (_dict.IsRussian(cyr) && TryGetHkl(LangRussian, out var ru))
-            {
-                _dispatcher.BeginInvoke(() => Replace(onScreen: latin, replacement: cyr, ru));
-                return true;
-            }
-
+        // Поле с MaxLength или маской может принять лишь часть клавиш. Не стираем чужой текст.
+        if (target.IsEdit && (_start is null ||
+            !NativeMethods.TryGetSelection(target.Focus, out var start, out var end) ||
+            start != end || start != _start + replacement.Length))
             return false;
-        }
-
-        if (lang == LangRussian)
-        {
-            // на экране cyr. Реальное рус. слово — не трогаем
-            if (_dict.IsRussian(cyr))
-                return false;
-            // не русское, но англ. чтение — реальное слово / IT-термин → набрано не в той раскладке
-            if (_dict.IsEnglish(latin) && TryGetHkl(LangEnglish, out var en))
-            {
-                _dispatcher.BeginInvoke(() => Replace(onScreen: cyr, replacement: latin, en));
-                return true;
-            }
-
+        if (original is not null && !_guard.Matches(original))
             return false;
-        }
 
-        return false;
+        // Не откладываем Backspace в очередь UI: к тому моменту курсор уже может быть в другом поле.
+        if (!Enabled || target != InputTarget.Current(Volatile.Read(ref _revision))
+            || !InputSimulator.TryReplaceWord(replacement))
+            return false;
+
+        // У следующего слова каретка ещё может находиться внутри предыдущей замены.
+        // Переносим ожидаемую позицию только в то же поле с запрошенной раскладкой.
+        // На следующем пробеле обязательно сверим её с фактической позицией.
+        _target = target with { Layout = layout };
+        _afterReplacement = target.IsEdit ? _start + (uint)replacement.Length + 1 : null;
+        NativeMethods.PostMessage(target.Focus, NativeMethods.WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, layout);
+        return true;
     }
 
-    private void Replace(string onScreen, string replacement, IntPtr targetHkl)
-    {
-        InputSimulator.SendBackspaces(onScreen.Length); // стереть набранное
-        InputSimulator.SendUnicodeText(replacement);     // напечатать в правильной раскладке
+    private static bool Held(int key) => NativeMethods.GetAsyncKeyState(key) < 0;
 
-        // переключить раскладку активного окна на нужный язык
-        var fg = NativeMethods.GetForegroundWindow();
-        NativeMethods.PostMessage(fg, NativeMethods.WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, targetHkl);
-
-        InputSimulator.SendKey((ushort)NativeMethods.VK_SPACE); // вернуть проглоченный пробел
-    }
-
-    private static char ToChar(int vk)
-    {
-        var shift = (NativeMethods.GetKeyState(NativeMethods.VK_SHIFT) & 0x8000) != 0;
-        var caps = (NativeMethods.GetKeyState(NativeMethods.VK_CAPITAL) & 0x0001) != 0;
-        var upper = shift ^ caps;
-        return (char)((upper ? 'A' : 'a') + (vk - 0x41));
-    }
-
-    /// <summary>Латинский символ физ. клавиши: A–Z + OEM-клавиши, дающие рус. буквы (х ъ ж э б ю ё).
-    /// LayoutConverter перекладывает их в кириллицу. false → клавиша не буква (граница слова).</summary>
-    private static bool TryLetterChar(int vk, out char ch)
-    {
-        if (vk is >= 0x41 and <= 0x5A)
-        {
-            ch = ToChar(vk);
-            return true;
-        }
-
-        ch = vk switch
-        {
-            0xDB => '[',  // х
-            0xDD => ']',  // ъ
-            0xBA => ';',  // ж
-            0xDE => '\'', // э
-            0xBC => ',',  // б
-            0xBE => '.',  // ю
-            0xC0 => '`',  // ё
-            _ => '\0',
-        };
-        return ch != '\0';
-    }
-
-    private static int CurrentLang()
-    {
-        var fg = NativeMethods.GetForegroundWindow();
-        var tid = NativeMethods.GetWindowThreadProcessId(fg, out _);
-        var lang = NativeMethods.GetKeyboardLayout(tid).ToInt32() & 0xFFFF;
-        return lang & 0x3FF;
-    }
+    private static int Language(IntPtr layout) => (int)(layout.ToInt64() & 0x3FF);
 
     private static bool TryGetHkl(int lang, out IntPtr hkl)
     {
-        hkl = IntPtr.Zero;
         var count = NativeMethods.GetKeyboardLayoutList(0, Array.Empty<IntPtr>());
-        if (count == 0)
-            return false;
+        var layouts = new IntPtr[count];
+        if (count > 0)
+            NativeMethods.GetKeyboardLayoutList(layouts.Length, layouts);
+        hkl = Array.Find(layouts, h => Language(h) == lang);
+        return hkl != IntPtr.Zero;
+    }
 
-        var list = new IntPtr[count];
-        NativeMethods.GetKeyboardLayoutList((int)count, list);
-        foreach (var h in list)
+    private readonly record struct InputTarget(IntPtr Window, IntPtr Focus, IntPtr Layout, int Revision, bool IsEdit)
+    {
+        public static InputTarget Current(int revision)
         {
-            if (((h.ToInt32() & 0xFFFF) & 0x3FF) == lang)
-            {
-                hkl = h;
-                return true;
-            }
+            if (!NativeMethods.TryGetForegroundInfo(out var info) || info.hwndMenuOwner != IntPtr.Zero
+                || info.hwndMoveSize != IntPtr.Zero || !AcceptsText(info.hwndFocus, out var isEdit))
+                return default;
+
+            var tid = NativeMethods.GetWindowThreadProcessId(info.hwndFocus, out _);
+            if (tid == 0)
+                return default;
+            var layout = NativeMethods.GetKeyboardLayout(tid);
+            return Language(layout) is English or Russian
+                ? new InputTarget(info.hwndActive, info.hwndFocus, layout, revision, isEdit)
+                : default;
         }
 
-        return false;
+        private static bool AcceptsText(IntPtr focus, out bool isEdit)
+        {
+            isEdit = false;
+            var name = new StringBuilder(128);
+            if (NativeMethods.GetClassName(focus, name, name.Capacity) == 0)
+                return false;
+            var cls = name.ToString();
+            if (cls.Equals("Edit", StringComparison.OrdinalIgnoreCase)
+                || cls.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase)
+                || cls.StartsWith("WindowsForms10.EDIT.", StringComparison.OrdinalIgnoreCase)
+                || cls.StartsWith("WindowsForms10.RichEdit", StringComparison.OrdinalIgnoreCase))
+            {
+                isEdit = true;
+                const int skip = NativeMethods.ES_PASSWORD | NativeMethods.ES_READONLY | NativeMethods.ES_NUMBER;
+                return (NativeMethods.GetWindowLong(focus, NativeMethods.GWL_STYLE) & skip) == 0;
+            }
+            return cls is not ("Button" or "SysListView32" or "SysTreeView32" or "DirectUIHWND");
+        }
     }
 
     public void Dispose()
     {
-        if (_hook == IntPtr.Zero)
-            return;
-
-        NativeMethods.UnhookWindowsHookEx(_hook);
-        _hook = IntPtr.Zero;
+        Enabled = false;
+        _dispatcher.BeginInvokeShutdown(DispatcherPriority.Send);
     }
 }

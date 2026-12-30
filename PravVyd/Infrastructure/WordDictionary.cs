@@ -9,6 +9,7 @@ public sealed class WordDictionary
 {
     private readonly HashSet<string> _en;
     private readonly HashSet<string> _ru;
+    private readonly HashSet<string> _preferredRussianKeys = new(StringComparer.Ordinal) { "dr", "dj" };
 
     // латиница без гласных, но валидные термины — НЕ конвертим EN→RU (иначе sql→ыйд).
     private static readonly HashSet<string> ItTerms = new(StringComparer.Ordinal)
@@ -22,12 +23,50 @@ public sealed class WordDictionary
         "linux", "unix", "bash", "zsh", "vim", "grep", "curl", "wget", "docker", "k8s",
         "redis", "mongodb", "postgres", "kafka", "github", "gitlab", "devops", "frontend",
         "backend", "kwargs", "args", "stdin", "stdout", "stderr", "env", "tmp", "src", "dist",
+        "javascript", "typescript", "vscode", "openai", "chatgpt",
     };
 
-    public WordDictionary()
+    public WordDictionary(string? personalFile = null)
     {
         _en = Load("PravVyd.Resources.en_words.txt", russian: false);
         _ru = Load("PravVyd.Resources.ru_words.txt", russian: true);
+        if (personalFile is not null)
+            LoadPersonal(personalFile);
+    }
+
+    // Исключения для коротких слов в переписке. Регистр важен для Dr., DR и DJ.
+    internal bool PreferRussian(string word) => _preferredRussianKeys.Contains(word);
+
+    private void LoadPersonal(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            if (stream.Length > 2 * 1024 * 1024)
+                return;
+            using var reader = new StreamReader(stream);
+            while (reader.ReadLine() is { } line)
+            {
+                var word = Norm(line);
+                var preferred = word.StartsWith('+');
+                if (preferred)
+                    word = word[1..];
+                if (word.Length is < 2 or > 40)
+                    continue;
+                if (!preferred && word.All(char.IsAsciiLetter))
+                    _en.Add(word);
+                else if (word.All(c => c is >= 'а' and <= 'я' or 'ё'))
+                {
+                    _ru.Add(NormRu(word));
+                    if (preferred)
+                        _preferredRussianKeys.Add(LayoutConverter.Convert(word));
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Необязательный локальный файл. Встроенные словари остаются доступны.
+        }
     }
 
     public bool IsEnglish(string word)

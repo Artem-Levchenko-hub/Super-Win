@@ -24,6 +24,39 @@ public static class LayoutConverter
         return builder.ToString();
     }
 
+    // Одна физическая клавиша даёт два варианта. Caps Lock влияет на Х, но не на [.
+    internal static (char English, char Russian) ReadKey(int vk, bool shift, bool caps)
+    {
+        if (vk is >= 'A' and <= 'Z')
+        {
+            var letter = (char)((shift ^ caps ? 'A' : 'a') + vk - 'A');
+            return (letter, EnToRu[letter]);
+        }
+
+        if (shift && vk is >= '0' and <= '9')
+            return (")!@#$%^&*("[vk - '0'], ")!\"№;%:?*("[vk - '0']);
+
+        var key = vk switch
+        {
+            0xDB => shift ? '{' : '[',
+            0xDD => shift ? '}' : ']',
+            0xBA => shift ? ':' : ';',
+            0xDE => shift ? '"' : '\'',
+            0xBC => shift ? '<' : ',',
+            0xBE => shift ? '>' : '.',
+            0xBF => shift ? '?' : '/',
+            0xC0 => shift ? '~' : '`',
+            _ => '\0',
+        };
+        if (key == '\0')
+            return default;
+
+        var ru = EnToRu[key];
+        if (caps && char.IsLetter(ru))
+            ru = shift ? char.ToLowerInvariant(ru) : char.ToUpperInvariant(ru);
+        return (key, ru);
+    }
+
     private static Dictionary<char, char> Build(string from, string to)
     {
         var map = new Dictionary<char, char>(from.Length);

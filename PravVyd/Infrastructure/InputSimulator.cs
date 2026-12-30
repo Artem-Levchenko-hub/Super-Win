@@ -5,47 +5,34 @@ namespace PravVyd.Infrastructure;
 /// <summary>Синтетический ввод: Ctrl+C (снять выделение) и Ctrl+V (вставить).</summary>
 public static class InputSimulator
 {
+    internal const int ReplacementTag = 0x50565350;
+
     public static void SendCtrlC() => SendCtrlCombo(NativeMethods.VK_C);
 
     public static void SendCtrlV() => SendCtrlCombo(NativeMethods.VK_V);
 
-    /// <summary>N нажатий Backspace (удалить набранное слово перед заменой).</summary>
-    public static void SendBackspaces(int count)
+    /// <summary>Одна очередь ввода: между удалением, словом и пробелом не вклинится следующая буква.</summary>
+    public static bool TryReplaceWord(string replacement)
     {
-        if (count <= 0)
-            return;
-
-        var inputs = new NativeMethods.INPUT[count * 2];
-        for (var i = 0; i < count; i++)
+        // Каждая клавиша в обеих поддерживаемых раскладках даёт ровно один символ.
+        var inputs = new NativeMethods.INPUT[replacement.Length * 4 + 2];
+        var pos = 0;
+        for (int i = 0; i < replacement.Length; i++)
         {
-            inputs[i * 2] = KeyDown(NativeMethods.VK_BACK);
-            inputs[i * 2 + 1] = KeyUp(NativeMethods.VK_BACK);
+            inputs[pos++] = Key(NativeMethods.VK_BACK, keyUp: false, ReplacementTag);
+            inputs[pos++] = Key(NativeMethods.VK_BACK, keyUp: true, ReplacementTag);
         }
-
-        NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
-    }
-
-    /// <summary>Одно нажатие виртуальной клавиши (напр. пробел).</summary>
-    public static void SendKey(ushort vk)
-    {
-        NativeMethods.INPUT[] inputs = { KeyDown(vk), KeyUp(vk) };
-        NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
-    }
-
-    /// <summary>Печатает текст как Unicode — не зависит от активной раскладки (KEYEVENTF_UNICODE).</summary>
-    public static void SendUnicodeText(string text)
-    {
-        if (string.IsNullOrEmpty(text))
-            return;
-
-        var inputs = new NativeMethods.INPUT[text.Length * 2];
-        for (var i = 0; i < text.Length; i++)
+        foreach (var ch in replacement)
         {
-            inputs[i * 2] = UnicodeKey(text[i], keyUp: false);
-            inputs[i * 2 + 1] = UnicodeKey(text[i], keyUp: true);
+            inputs[pos++] = UnicodeKey(ch, keyUp: false);
+            inputs[pos++] = UnicodeKey(ch, keyUp: true);
         }
+        inputs[pos++] = Key(NativeMethods.VK_SPACE, keyUp: false, ReplacementTag);
+        inputs[pos] = Key(NativeMethods.VK_SPACE, keyUp: true, ReplacementTag);
 
-        NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
+        // Если Windows заблокировала ввод, отдаём исходный пробел приложению.
+        var sent = NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
+        return sent >= inputs.Length - 1;
     }
 
     private static NativeMethods.INPUT UnicodeKey(char ch, bool keyUp) => new()
@@ -57,6 +44,7 @@ public static class InputSimulator
             {
                 wVk = 0,
                 wScan = ch,
+                dwExtraInfo = ReplacementTag,
                 dwFlags = NativeMethods.KEYEVENTF_UNICODE | (keyUp ? NativeMethods.KEYEVENTF_KEYUP : 0),
             },
         },
@@ -79,7 +67,7 @@ public static class InputSimulator
 
     private static NativeMethods.INPUT KeyUp(ushort vk) => Key(vk, keyUp: true);
 
-    private static NativeMethods.INPUT Key(ushort vk, bool keyUp) => new()
+    private static NativeMethods.INPUT Key(ushort vk, bool keyUp, int tag = 0) => new()
     {
         type = NativeMethods.INPUT_KEYBOARD,
         u = new NativeMethods.InputUnion
@@ -88,6 +76,7 @@ public static class InputSimulator
             {
                 wVk = vk,
                 dwFlags = keyUp ? NativeMethods.KEYEVENTF_KEYUP : 0,
+                dwExtraInfo = tag,
             },
         },
     };

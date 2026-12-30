@@ -37,19 +37,20 @@ public partial class App : Application
 
         _bubble = new BubbleWindow(_settings, _store, service);
 
+        // Автоисправление, клики и Quick Look получают события отдельно от тяжёлого превью WPF.
+        _autoLayout = new AutoLayoutService(_settings, new WordDictionary(SettingsStore.PersonalWordsPath));
+
         // панель появляется по выделению, а не висит постоянно
-        _watcher = new SelectionWatcher(_bubble.HitTestPhysical, _bubble.ShowNear, _bubble.HideBubble)
+        _watcher = new SelectionWatcher(_autoLayout.HookDispatcher, _bubble.HitTestPhysical, _bubble.ShowNear, _bubble.HideBubble)
         {
             Enabled = _settings.BubbleVisible,
         };
+        _watcher.PointerPressed += _autoLayout.Invalidate;
 
         // полка прячется за краем экрана и плавно выезжает при перетаскивании файла
         _shelf = new ShelfWindow();
         _shelf.Show(); // создаём HWND за правым краем (скрыто) — чтобы стать drop-целью, когда выедет
-        _shelfAuto = new ShelfAutoShow(_shelf);
-
-        // авто-раскладка по пробелу (Punto-style, на словарях): ghbdtn↔привет, руддщ↔hello + смена раскладки
-        _autoLayout = new AutoLayoutService(_settings, new WordDictionary());
+        _shelfAuto = new ShelfAutoShow(_autoLayout.HookDispatcher, _shelf);
 
         _tray = new TrayIcon(_settings, _store, _bubble, _watcher, _shelfAuto, _autoLayout);
 
@@ -62,7 +63,7 @@ public partial class App : Application
         _ = new LayoutFixService(_hotkeys, new SelectionCapture(), new ClipboardService(), _tray.Notify);
 
         // пробел в Проводнике на выбранном файле → мгновенное превью (Quick Look)
-        _quicklook = new QuickLookService();
+        _quicklook = new QuickLookService(_autoLayout.HookDispatcher);
 
         // Ctrl+Shift+T — открыть заново последнюю закрытую папку Проводника
         _recentClosed = new RecentlyClosedService(_hotkeys, _tray.Notify);
@@ -75,11 +76,11 @@ public partial class App : Application
     {
         _recentClosed?.Dispose();
         _shelfAuto?.Dispose();
-        _autoLayout?.Dispose();
         _quicklook?.Dispose();
         _pinner?.Dispose();
         _hotkeys?.Dispose();
         _watcher?.Dispose();
+        _autoLayout?.Dispose();
         _tray?.Dispose();
         base.OnExit(e);
     }

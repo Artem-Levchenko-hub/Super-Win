@@ -40,10 +40,13 @@ public sealed class TrayIcon : IDisposable
         menu.Items.Add(new ToolStripMenuItem("Вернуть закрытую папку: Ctrl+Shift+T") { Enabled = false });
         menu.Items.Add(new ToolStripMenuItem("Исправить раскладку: Ctrl+Alt+R") { Enabled = false });
 
-        var autoLayoutItem = new ToolStripMenuItem("Авто-раскладка по пробелу (ghbdtn→привет)")
+        var autoLayoutItem = new ToolStripMenuItem(_autoLayout.IsAvailable
+            ? "Автоисправление по пробелу · RU ↔ EN"
+            : "Автоисправление недоступно. Перезапустите приложение")
         {
             CheckOnClick = true,
-            Checked = _autoLayout.Enabled,
+            Enabled = _autoLayout.IsAvailable,
+            Checked = _autoLayout.IsAvailable && _autoLayout.Enabled,
         };
         autoLayoutItem.CheckedChanged += (_, _) =>
         {

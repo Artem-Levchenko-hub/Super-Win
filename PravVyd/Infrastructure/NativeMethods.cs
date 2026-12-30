@@ -122,6 +122,9 @@ internal static class NativeMethods
     public const int WM_MOUSEMOVE = 0x0200;
     public const int WM_LBUTTONDOWN = 0x0201;
     public const int WM_LBUTTONUP = 0x0202;
+    public const int WM_RBUTTONDOWN = 0x0204;
+    public const int WM_MBUTTONDOWN = 0x0207;
+    public const int WM_XBUTTONDOWN = 0x020B;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT
@@ -191,6 +194,7 @@ internal static class NativeMethods
     public const int WH_KEYBOARD_LL = 13;
     public const int WM_KEYDOWN = 0x0100;
     public const int WM_KEYUP = 0x0101;
+    public const int WM_SYSKEYDOWN = 0x0104;
     public const int VK_SPACE = 0x20;
 
     public delegate IntPtr LowLevelKeyboardProc(int nCode, IntPtr wParam, IntPtr lParam);
@@ -205,9 +209,53 @@ internal static class NativeMethods
     public const uint KEYEVENTF_UNICODE = 0x0004;
     public const ushort VK_BACK = 0x08;
     public const int VK_SHIFT = 0x10;
+    public const int VK_MENU = 0x12;
     public const int VK_CAPITAL = 0x14;
+    public const int VK_LWIN = 0x5B;
+    public const int VK_RWIN = 0x5C;
+    public const int VK_LSHIFT = 0xA0;
+    public const int VK_RSHIFT = 0xA1;
     public const int LLKHF_INJECTED = 0x10;
     public const uint WM_INPUTLANGCHANGEREQUEST = 0x0050;
+    public const int GWL_STYLE = -16;
+    public const int ES_PASSWORD = 0x0020;
+    public const int ES_READONLY = 0x0800;
+    public const int ES_NUMBER = 0x2000;
+    private const uint EM_GETSEL = 0x00B0;
+    private const uint SMTO_BLOCK = 0x1;
+    private const uint SMTO_ABORTIFHUNG = 0x2;
+    private const uint SMTO_ERRORONEXIT = 0x20;
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageTimeoutW")]
+    private static extern IntPtr SendMessageTimeout(IntPtr hwnd, uint message, out uint start, out uint end,
+        uint flags, uint timeout, out UIntPtr result);
+
+    // Запрашиваем только границы выделения. Не читаем текст поля и не ждём зависший редактор.
+    public static bool TryGetSelection(IntPtr hwnd, out uint start, out uint end) =>
+        SendMessageTimeout(hwnd, EM_GETSEL, out start, out end,
+            SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 15, out _) != IntPtr.Zero;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct GUITHREADINFO
+    {
+        public uint cbSize;
+        public uint flags;
+        public IntPtr hwndActive, hwndFocus, hwndCapture, hwndMenuOwner, hwndMoveSize, hwndCaret;
+        public RECT rcCaret;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO info);
+
+    public static bool TryGetForegroundInfo(out GUITHREADINFO info)
+    {
+        info = new GUITHREADINFO { cbSize = (uint)Marshal.SizeOf<GUITHREADINFO>() };
+        return GetGUIThreadInfo(0, ref info) && info.hwndActive != IntPtr.Zero && info.hwndFocus != IntPtr.Zero;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern short GetAsyncKeyState(int nVirtKey);
 
     [DllImport("user32.dll")]
     public static extern short GetKeyState(int nVirtKey);

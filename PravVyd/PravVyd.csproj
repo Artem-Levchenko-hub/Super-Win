@@ -12,13 +12,14 @@
     <AssemblyName>PravVyd</AssemblyName>
     <RootNamespace>PravVyd</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>0.3.0</Version>
+    <Version>0.3.1</Version>
     <Product>Правильный выделяльщик</Product>
     <!-- WinForms DPI bootstrap (SetHighDpiMode) never runs — нет WinForms message loop, только NotifyIcon. DPI задаёт WPF через манифест. -->
     <NoWarn>$(NoWarn);WFAC010</NoWarn>
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="PravVyd.Tests" />
     <!-- Tray needs WinForms NotifyIcon, but its implicit usings clash with WPF (Point/Clipboard/Application). Keep WinForms types file-local. -->
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />

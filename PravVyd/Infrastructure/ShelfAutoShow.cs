@@ -17,15 +17,15 @@ public sealed class ShelfAutoShow : IDisposable
     private IntPtr _hook;
     private bool _armed; // ЛКМ зажата над файловым окном — возможно начало drag
     private bool _shown; // полка уже выехала в текущем drag
-    private bool _enabled = true;
+    private volatile bool _enabled = true;
 
-    public ShelfAutoShow(ShelfWindow shelf)
+    public ShelfAutoShow(Dispatcher hookDispatcher, ShelfWindow shelf)
     {
         _shelf = shelf;
         _dispatcher = Application.Current.Dispatcher;
         _proc = HookCallback;
-        _hook = NativeMethods.SetWindowsHookEx(
-            NativeMethods.WH_MOUSE_LL, _proc, NativeMethods.GetModuleHandle(null), 0);
+        _hook = hookDispatcher.Invoke(() => NativeMethods.SetWindowsHookEx(
+            NativeMethods.WH_MOUSE_LL, _proc, NativeMethods.GetModuleHandle(null), 0));
     }
 
     public bool Enabled
