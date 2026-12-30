@@ -12,7 +12,7 @@ internal sealed class AutoLayoutWord(WordDictionary dictionary)
     public bool IsEmpty => _length == 0;
 
     public string? Original(bool russian) =>
-        _length is >= 2 and <= Limit ? new string(russian ? _ru : _en, 0, _length) : null;
+        _length is >= 1 and <= Limit ? new string(russian ? _ru : _en, 0, _length) : null;
 
     public bool CanLearn(string input, bool russian) =>
         LearnedWords.Candidate(input) is { } word && !Known(word, russian);

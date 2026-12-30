@@ -5,7 +5,7 @@ using PravVyd.Settings;
 
 namespace PravVyd.Infrastructure;
 
-/// <summary>Исправляет текущее слово по пробелу и запрашивает смену раскладки у поля ввода.</summary>
+/// <summary>Исправляет раскладку на пробеле с учётом предыдущих слов в этом же поле.</summary>
 public sealed class AutoLayoutService : IDisposable
 {
     private const int English = 0x09;
@@ -13,6 +13,11 @@ public sealed class AutoLayoutService : IDisposable
     private readonly NativeMethods.LowLevelKeyboardProc _proc;
     private readonly Dispatcher _dispatcher;
     private readonly AutoLayoutWord _word;
+    private readonly WordDictionary _dictionary;
+    private readonly AutoLayoutPhrase _phrase = new();
+    private sealed record DeferredWord(string Original, ContextWord Alternative, Task<TextInputGuard.Match> Check);
+    private DeferredWord? _deferred;
+    private DispatcherTimer _expiry = null!;
     private readonly TextInputGuard _guard = new();
     private IntPtr _hook;
     private volatile bool _enabled;
@@ -21,6 +26,7 @@ public sealed class AutoLayoutService : IDisposable
     private InputTarget _target;
     private uint? _start;
     private uint? _afterReplacement;
+    private uint? _continuation;
     private int? _learningSession;
 
     public bool IsAvailable => _hook != IntPtr.Zero;
@@ -41,6 +47,7 @@ public sealed class AutoLayoutService : IDisposable
     public AutoLayoutService(AppSettings settings, WordDictionary dict)
     {
         Enabled = settings.AutoLayoutFix;
+        _dictionary = dict;
         _word = new AutoLayoutWord(dict);
         Learning = dict.Learning;
         _proc = HookCallback;
@@ -50,6 +57,8 @@ public sealed class AutoLayoutService : IDisposable
         var thread = new Thread(() =>
         {
             var dispatcher = Dispatcher.CurrentDispatcher;
+            _expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(12) };
+            _expiry.Tick += (_, _) => ClearPhrase();
             _hook = NativeMethods.SetWindowsHookEx(
                 NativeMethods.WH_KEYBOARD_LL, _proc, NativeMethods.GetModuleHandle(null), 0);
             ready.SetResult(dispatcher);
@@ -102,9 +111,18 @@ public sealed class AutoLayoutService : IDisposable
         return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
     }
 
+    private void ClearPhrase()
+    {
+        _phrase.Reset();
+        _expiry.Stop();
+        _deferred = null;
+        _continuation = null;
+    }
+
     private void Reset()
     {
         _word.Reset();
+        ClearPhrase();
         _afterReplacement = null;
         _start = null;
         _learningSession = null;
@@ -138,7 +156,11 @@ public sealed class AutoLayoutService : IDisposable
         var pending = _afterReplacement;
         _afterReplacement = null;
         if (vk == NativeMethods.VK_BACK)
+        {
+            if (_word.IsEmpty)
+                ClearPhrase(); // Удалён пробел между словами.
             _word.Backspace();
+        }
         else if (vk == NativeMethods.VK_SPACE)
             return TryCorrect(target);
         else
@@ -147,7 +169,13 @@ public sealed class AutoLayoutService : IDisposable
             {
                 _learningSession = Learning?.Session;
                 if (target.IsEdit)
+                {
                     _start = pending ?? (NativeMethods.TryGetSelection(target.Focus, out var position, out _) ? position : null);
+                    // Редактор мог переставить курсор программно к другому вхождению тех же слов.
+                    if ((_deferred is not null || _phrase.Prefix.Length > 0)
+                        && (_start is null || _start != _continuation))
+                        ClearPhrase();
+                }
                 _guard.Prepare();
             }
             _word.Append(vk, shift, caps);
@@ -155,32 +183,91 @@ public sealed class AutoLayoutService : IDisposable
         return false;
     }
 
+    private void Defer(string original, ContextWord alternative, Task<TextInputGuard.Match>? check)
+    {
+        if (check is null || (check.IsCompletedSuccessfully && check.Result.Field is null))
+        {
+            ClearPhrase();
+            return;
+        }
+        _deferred = new DeferredWord(original, alternative, check);
+        _continuation = _start + (uint)original.Length + 1;
+        _expiry.Start();
+    }
+
     private bool TryCorrect(InputTarget target)
     {
         var russian = Language(target.Layout) == Russian;
-        var replacement = _word.Suggest(russian);
+        var direct = _word.Suggest(russian);
         var original = _word.Original(russian);
         _word.Reset();
-        if (original is null || (replacement is null &&
-            (_learningSession is null || !_word.CanLearn(original, russian))))
+        _expiry.Stop();
+        if (original is null)
+        {
+            ClearPhrase();
             return false;
+        }
+
+        // Завершение фоновой проверки ничего не печатает. Её результат можно использовать
+        // только на следующем пробеле, с новой сверкой всей фразы и фокуса.
+        if (_deferred is { } prior)
+        {
+            _deferred = null;
+            if (prior.Check.IsCompletedSuccessfully && prior.Check.Result.Field is { } field)
+                _phrase.Resolve(prior.Original, null, prior.Alternative, field, prefixMatches: true);
+            else
+                _phrase.Reset();
+        }
+
+        var alternative = direct is null ? _dictionary.InContext(original, russian) : null;
+        if (alternative is { } candidate && _phrase.Prefix.Length == 0)
+        {
+            // Одного спорного слова недостаточно для замены. Первый пробел пропускаем сразу.
+            Defer(original, candidate, _guard.Origin);
+            return false;
+        }
+        var learn = direct is null && alternative is null && _learningSession is not null &&
+            _word.CanLearn(original, russian);
+        if (direct is null && alternative is null && !learn)
+        {
+            // Для обычного слова достаточно фоновой проверки поля. Не задерживаем пробел.
+            _phrase.Resolve(original, null, null, _guard.ReadyField, prefixMatches: true);
+            if (_phrase.Field is not null)
+                _expiry.Start();
+            return false;
+        }
 
         // Даже нативный Edit может скрывать пароль без ES_PASSWORD (например, MaskedTextBox).
         // Всегда проверяем защиту поля и фокус. Для обучения дополнительно сверяем само слово.
-        if (!_guard.Matches(original, verifyText: !target.IsEdit || replacement is null))
+        var match = _guard.Verify(original, !target.IsEdit || direct is null,
+            learn ? "" : _phrase.Prefix, _phrase.Field, out var delayed);
+        if (match.Field is null)
+        {
+            ClearPhrase();
+            // Если редактор ответит с опозданием, ещё можно исправить пропуск вместе
+            // со следующим словом. Отклонённая проверка не даёт права на повтор.
+            if (direct is not null && delayed is not null && original.All(char.IsLetter))
+                Defer(original, new ContextWord(direct, false), delayed);
             return false;
+        }
         // При быстром вводе последнее WM_CHAR может ещё ждать в очереди. Проверяем позицию
         // после UIA и непосредственно перед заменой. Поля с MaxLength могут принять лишь часть слова.
         if (target.IsEdit && (_start is null ||
             !NativeMethods.TryGetSelection(target.Focus, out var start, out var end) ||
             start != end || start != _start + original.Length))
+        {
+            _phrase.Reset();
             return false;
+        }
 
-        // Считаем только проверенное слово, оставленное пользователем в исходной раскладке.
-        // Результаты автозамены и синтетические клавиши не обучают словарь.
+        var replacement = _phrase.Resolve(original, direct, alternative, match.Field, match.PrefixMatches);
         if (replacement is null)
         {
-            if (Enabled && target == InputTarget.Current(Volatile.Read(ref _revision)) && _learningSession is int session)
+            _continuation = target.IsEdit ? _start + (uint)original.Length + 1 : null;
+            if (_phrase.Field is not null)
+                _expiry.Start();
+            // Не обучаем словарь на сомнительном вводе и автозаменах.
+            if (learn && Enabled && target == InputTarget.Current(Volatile.Read(ref _revision)) && _learningSession is int session)
                 Learning?.Observe(original, session);
             return false;
         }
@@ -195,7 +282,8 @@ public sealed class AutoLayoutService : IDisposable
         // Переносим ожидаемую позицию только в то же поле с запрошенной раскладкой.
         // На следующем пробеле обязательно сверим её с фактической позицией.
         _target = target with { Layout = layout };
-        _afterReplacement = target.IsEdit ? _start + (uint)replacement.Length + 1 : null;
+        // _start — начало последнего слова, длина уже набранного префикса не меняется.
+        _afterReplacement = target.IsEdit ? _start + (uint)original.Length + 1 : null;
         NativeMethods.PostMessage(target.Focus, NativeMethods.WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, layout);
         return true;
     }

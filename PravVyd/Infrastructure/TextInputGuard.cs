@@ -6,7 +6,7 @@ namespace PravVyd.Infrastructure;
 /// <summary>Проверка активного элемента и слова перед курсором через UI Automation.</summary>
 internal sealed class TextInputGuard
 {
-    private Task<int[]?>? _origin;
+    public Task<Match>? Origin { get; private set; }
     private Task _pending = Task.CompletedTask;
     private bool _firstCheck = true;
 
@@ -14,80 +14,91 @@ internal sealed class TextInputGuard
     // элемента, полученный при начале слова. Запросы к редактору исполняются вне хука.
     public void Prepare()
     {
-        _origin = null;
+        Origin = null;
         if (!_pending.IsCompleted)
             return;
-        _origin = Task.Run(() =>
+        Origin = Task.Run(() =>
         {
             try
             {
                 var field = AutomationElement.FocusedElement;
-                return field is null || field.Current.IsPassword ? null : field.GetRuntimeId();
+                return field is null || field.Current.IsPassword || !field.Current.IsEnabled
+                    ? default : new Match(field.GetRuntimeId(), true);
             }
             catch (Exception)
             {
-                return null;
+                return default;
             }
         });
-        _pending = _origin;
+        _pending = Origin;
     }
 
-    public bool Matches(string original, bool verifyText)
+    internal readonly record struct Match(int[]? Field, bool PrefixMatches);
+    public int[]? ReadyField => Origin is { IsCompletedSuccessfully: true } ? Origin.Result.Field : null;
+
+    public Match Verify(string original, bool verifyText, string prefix, int[]? previousField,
+        out Task<Match>? delayed)
     {
-        // Для нативной замены позицию сверит EM_GETSEL. Не читаем диапазон через UIA дважды.
-        var query = verifyText ? MatchesAsync(original) : SameFieldAsync();
-        var timeout = _firstCheck ? 120 : 60;
+        // Даже в нативном Edit замена нескольких слов требует точного совпадения всего суффикса.
+        var query = QueryAsync(verifyText || prefix.Length > 0 ? original : null, prefix, previousField);
+        var timeout = _firstCheck ? 120 : prefix.Length > 0 ? 90 : 60;
         _firstCheck = false;
-        return query.Wait(timeout) && query.Result;
+        delayed = query.Wait(timeout) ? null : query;
+        return delayed is null ? query.Result : default;
     }
 
-    public Task<bool> SameFieldAsync() => QueryAsync(null);
+    public async Task<bool> SameFieldAsync() => (await QueryAsync(null).ConfigureAwait(false)).Field is not null;
 
-    public Task<bool> MatchesAsync(string original) => QueryAsync(original);
+    public async Task<bool> MatchesAsync(string original) =>
+        (await QueryAsync(original).ConfigureAwait(false)).Field is not null;
 
-    private Task<bool> QueryAsync(string? original)
+    private Task<Match> QueryAsync(string? original, string prefix = "", int[]? previousField = null)
     {
         // Зависший редактор не должен блокировать клавиатуру и накапливать запросы.
-        var origin = _origin;
+        var origin = Origin;
         if (origin is null)
-            return Task.FromResult(false);
-        var query = Task.Run(async () => await origin.ConfigureAwait(false) is { } id && Check(original, id));
+            return Task.FromResult(default(Match));
+        var query = Task.Run(async () => (await origin.ConfigureAwait(false)).Field is { } id
+            ? Check(original, id, id.AsSpan().SequenceEqual(previousField) ? prefix : "") : default);
         _pending = query;
         return query;
     }
 
-    private static bool Check(string? original, int[] id)
+    private static Match Check(string? original, int[] id, string prefix)
     {
         try
         {
             var field = AutomationElement.FocusedElement;
             if (field is null || !Automation.Compare(id, field.GetRuntimeId())
                 || field.Current.IsPassword || !field.Current.IsEnabled)
-                return false;
+                return default;
             if (original is null)
-                return true;
+                return new Match(id, true);
             if (!field.TryGetCurrentPattern(TextPattern.Pattern, out var pattern))
-                return false;
+                return default;
 
             var ranges = ((TextPattern)pattern).GetSelection();
             if (ranges.Length != 1)
-                return false;
+                return default;
 
             var caret = ranges[0];
             if (caret.CompareEndpoints(TextPatternRangeEndpoint.Start, caret, TextPatternRangeEndpoint.End) != 0
                 || caret.GetAttributeValue(TextPattern.IsReadOnlyAttribute) is true)
-                return false;
+                return default;
 
-            // Смотрим только ожидаемые символы перед кареткой. Никакого чтения всего документа.
-            var moved = caret.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -original.Length);
-            return moved == -original.Length && caret.GetText(original.Length + 1) == original
-                && AutomationElement.FocusedElement is { } current
-                && Automation.Compare(id, current.GetRuntimeId());
+            // Не читаем документ. При расхождении в начале допустима только замена текущего слова.
+            var length = prefix.Length + original.Length;
+            var moved = caret.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -length);
+            var text = caret.GetText(length + 1);
+            if (text.Length != -moved || !text.EndsWith(original, StringComparison.Ordinal) ||
+                AutomationElement.FocusedElement is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
+                return default;
+            return new Match(id, text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal));
         }
         catch (Exception)
         {
             // Поле закрылось, сменился фокус или провайдер не поддерживает нужную операцию.
-            return false;
+            return default;
         }
     }
 }

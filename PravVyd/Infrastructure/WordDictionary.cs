@@ -9,6 +9,9 @@ public sealed class WordDictionary
 {
     private readonly HashSet<string> _en;
     private readonly HashSet<string> _ru;
+    private readonly HashSet<string> _common = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _personal = new(StringComparer.Ordinal);
+    private readonly HashSet<(char, char, char)> _triples = new();
     private readonly HashSet<string> _preferredRussianKeys = new(StringComparer.Ordinal) { "dr", "dj" };
 
     // латиница без гласных, но валидные термины — НЕ конвертим EN→RU (иначе sql→ыйд).
@@ -67,10 +70,14 @@ public sealed class WordDictionary
                 if (word.Length is < 2 or > 40)
                     continue;
                 if (!preferred && word.All(char.IsAsciiLetter))
+                {
                     _en.Add(word);
+                    _personal.Add(word);
+                }
                 else if (word.All(c => c is >= 'а' and <= 'я' or 'ё'))
                 {
                     _ru.Add(NormRu(word));
+                    _personal.Add(NormRu(word));
                     if (preferred)
                         _preferredRussianKeys.Add(LayoutConverter.Convert(word));
                 }
@@ -99,7 +106,48 @@ public sealed class WordDictionary
     // ё→е: списки/ввод могут различаться написанием — приводим к одному виду.
     private static string NormRu(string w) => Norm(w).Replace('ё', 'е');
 
-    private static HashSet<string> Load(string resource, bool russian)
+    // Слабая подсказка используется только вместе с другими словами той же фразы.
+    internal ContextWord? InContext(string input, bool russian)
+    {
+        var word = input.EndsWith(',') ? input[..^1] : input;
+        if (word.Length is 0 or > 24 || word.Skip(1).Any(char.IsUpper)
+            || !word.All(c => russian ? c is >= 'а' and <= 'я' or >= 'А' and <= 'Я' or 'ё' or 'Ё'
+                                      : char.IsAsciiLetter(c)))
+            return null;
+        var source = NormRu(word);
+        if (_personal.Contains(source) || ItTerms.Contains(source) || Learning?.Contains(source) == true ||
+            source is "vk" or "dr" or "dj" || (word.Length > 1 && _common.Contains(source)) ||
+            (word.Length >= 4 && (_en.Contains(source) || _ru.Contains(source))))
+            return null;
+
+        var converted = LayoutConverter.Convert(word);
+        var target = NormRu(converted);
+        if (!target.All(char.IsLetter) || (russian && _preferredRussianKeys.Contains(target)))
+            return null;
+        var common = target.Length == 1
+            ? (russian ? "ia" : "явисуаок").Contains(target[0])
+            : _common.Contains(target);
+        if (!common)
+        {
+            // Незнакомое слово допускаем только при явной разнице в сочетаемости букв.
+            // Например, в «приветосики» все тройки встречаются в словаре, в ghbdtnjcbrb — почти нет.
+            if (source.Length < 5 || _en.Contains(source) || _ru.Contains(source) ||
+                MissingTriples(source) * 2 < source.Length - 2 || MissingTriples(target) != 0)
+                return null;
+        }
+        return new ContextWord(converted + input[word.Length..], common);
+    }
+
+    private int MissingTriples(string word)
+    {
+        int missing = 0;
+        for (int i = 2; i < word.Length; i++)
+            if (!_triples.Contains((word[i - 2], word[i - 1], word[i])))
+                missing++;
+        return missing;
+    }
+
+    private HashSet<string> Load(string resource, bool russian)
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource);
@@ -111,8 +159,13 @@ public sealed class WordDictionary
         while ((line = reader.ReadLine()) != null)
         {
             var w = russian ? NormRu(line) : Norm(line);
-            if (w.Length > 0)
-                set.Add(w);
+            if (w.Length == 0 || !set.Add(w))
+                continue;
+            // Оба встроенных списка упорядочены по убыванию частоты.
+            if (set.Count <= 1500)
+                _common.Add(w);
+            for (int i = 2; i < w.Length; i++)
+                _triples.Add((w[i - 2], w[i - 1], w[i]));
         }
 
         return set;

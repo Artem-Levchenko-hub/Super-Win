@@ -2,7 +2,8 @@ using PravVyd.Infrastructure;
 
 // Локальный прогон без установки глобальных хуков и без отправки клавиш в активное окно.
 // Вход тестов — позиции клавиш на US-клавиатуре, включая Shift, а не готовый текст.
-var word = new AutoLayoutWord(new WordDictionary());
+var standard = new WordDictionary();
+var word = new AutoLayoutWord(standard);
 int passed = 0, failed = 0;
 const string plain = "`1234567890[];',./-";
 const string shifted = "~!@#$%^&*(){}:\"<>?_";
@@ -156,9 +157,91 @@ void Expect(bool condition, string name)
     else
     {
         failed++;
-        Console.Error.WriteLine($"Learning failed: {name}");
+        Console.Error.WriteLine($"Failed: {name}");
     }
 }
+
+// Последовательные пробелы. Проверяем промежуточный результат и замену ровно одного суффикса.
+void Phrase(string keys, string expected, bool ru = false, WordDictionary? dictionary = null,
+    bool changeField = false, bool mismatch = false, bool reset = false)
+{
+    var dict = dictionary ?? standard;
+    var before = word;
+    word = new AutoLayoutWord(dict);
+    var phrase = new AutoLayoutPhrase();
+    var result = "";
+    foreach (var token in keys.Split(' '))
+    {
+        if (reset) phrase.Reset();
+        Type(token);
+        var original = word.Original(ru);
+        var direct = word.Suggest(ru);
+        word.Reset();
+        if (original is null)
+        {
+            phrase.Reset();
+            result += " ";
+            continue;
+        }
+        var alternative = direct is null ? dict.InContext(original, ru) : null;
+        int[] field = [1, changeField && result.Length > 0 ? 2 : 1];
+        var prefix = !mismatch && result.EndsWith(phrase.Prefix, StringComparison.Ordinal);
+        var replacement = phrase.Resolve(original, direct, alternative, field, prefix);
+        result += original;
+        if (replacement is not null)
+        {
+            result = result[..^replacement.Length] + replacement;
+            ru = !ru;
+        }
+        result += " ";
+    }
+    Expect(result == expected + " ", $"phrase [{keys}] expected [{expected}] got [{result}]");
+    word = before;
+}
+
+Phrase("z", "z");
+Phrase("ns", "ns");
+Phrase("z [jxe", "я хочу");
+Phrase("Z [jxe", "Я хочу");
+Phrase("lf, rjytxyj!", "да, конечно!");
+Phrase("ns rfr", "ты как");
+Phrase("lf ns", "да ты");
+Phrase("z d dr", "я в вк");
+Phrase("d dcnhjtyyjq drkflrt", "в встроенной вкладке");
+Phrase("dj dcnhjtyyjq drkflrt", "во встроенной вкладке");
+Phrase("z yt gjybvf.", "я не понимаю");
+Phrase("ghbdtnjcbrb rfr", "приветосики как");
+Phrase("rjnjhflfh ghbdtn", "которадар привет");
+Phrase("I want", "I want", ru: true);
+Phrase("hi world", "hi world", ru: true);
+Phrase("i want", "i want");
+Phrase("hello ghbdtn", "hello привет");
+Phrase("use ns ghbdtn", "use ns привет");
+Phrase("we use ns ghbdtn", "we use ns привет");
+Phrase("sql ghbdtn", "sql привет");
+Phrase("vk ghbdtn", "vk привет");
+Phrase("DJ ghbdtn", "DJ привет");
+Phrase("here ghbdtn", "here привет");
+Phrase("qzxxzz ghbdtn", "qzxxzz привет");
+Phrase("foo.bar ghbdtn", "foo.bar привет");
+Expect(standard.InContext("abc123", false) is null, "ignore numbers in a phrase");
+Phrase("z. [jxe", "z. хочу");
+Phrase("z  [jxe", "z  хочу");
+Phrase("z [jxe", "z хочу", changeField: true);
+Phrase("z [jxe", "z хочу", mismatch: true);
+Phrase("z [jxe", "z хочу", reset: true);
+Phrase("z hello [jxe", "z hello хочу");
+Phrase("z [jxw\be", "я хочу");
+Phrase("z d vjcrdt", "я в москве");
+Phrase("z [jxe hello", "я хочу hello");
+Phrase("LF ghbdtn", "LF привет");
+Phrase("github vs ghbdtn", "github vs привет");
+Phrase("Herb vs spice", "Herb vs spice");
+Phrase("herb ghbdtn", "herb привет");
+Phrase("tot vs toddler", "tot vs toddler");
+Phrase("Ye vs Drake", "Ye vs Drake");
+Phrase("vs [jnbv", "мы хотим");
+Phrase("lf vs [jnbv", "да мы хотим");
 
 // Профиль в отдельном временном каталоге. Проверяем и реальные запись/чтение Windows DPAPI.
 var dir = Directory.CreateTempSubdirectory("PravVyd.Tests-");
@@ -192,7 +275,8 @@ try
     }
     using (var learning = new LearnedWords(learnedFile, enabled: true))
     {
-        word = new AutoLayoutWord(new WordDictionary(manualFile, learning));
+        var dictionary = new WordDictionary(manualFile, learning);
+        word = new AutoLayoutWord(dictionary);
         var session = learning.Session!.Value;
         learning.Observe("которадар,", session);
         Expect(learning.Status.Learned == 1, "third occurrence across restart");
@@ -212,6 +296,7 @@ try
         learning.Observe("lf", session, manual: true);
         Check("lf", null);
         Check("lf", "lf", ru: true);
+        Phrase("lf ghbdtn", "lf привет", dictionary: dictionary);
         learning.Observe("ыйд", session, manual: true);
         Check("sql", null);
         learning.Enabled = false;
