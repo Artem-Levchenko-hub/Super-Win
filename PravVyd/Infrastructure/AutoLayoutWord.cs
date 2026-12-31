@@ -57,6 +57,9 @@ internal sealed class AutoLayoutWord(WordDictionary dictionary)
             start++;
         while (end > start && Closing.Contains(source[end - 1]))
             end--;
+        // «ул.» и «янв.» — сокращения даже при наличии словарного совпадения в другой раскладке.
+        if (russian && end > start && end < _length && source[end] == '.' &&
+            !RussianPunctuation.EndsSentence(new string(source, start, end - start + 1))) return null;
 
         // Валидное исходное слово, включая IT-термины, всегда имеет приоритет.
         if (end > start)

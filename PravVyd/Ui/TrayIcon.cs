@@ -113,6 +113,18 @@ public sealed class TrayIcon : IDisposable
             }
         };
         menu.DropDownItems.Add(finish);
+        var capitals = new ToolStripMenuItem("Заглавная после точки, ? и !") { CheckOnClick = true };
+        capitals.Click += (_, _) =>
+        {
+            writer.CapitalizeAfterStop = _settings.CapitalizeAfterStop = capitals.Checked;
+            _autoLayout.Invalidate();
+            try { _store.Save(_settings); }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+            {
+                Notify("Настройка действует до перезапуска. Не удалось сохранить изменения.");
+            }
+        };
+        menu.DropDownItems.Add(capitals);
         var status = new ToolStripMenuItem { Enabled = false };
         menu.DropDownItems.Add(status);
         menu.DropDownOpening += (_, _) =>
@@ -121,6 +133,8 @@ public sealed class TrayIcon : IDisposable
                 if (item.Tag is WritingMode mode) item.Checked = mode == writer.Mode;
             finish.Checked = _autoLayout.FinishOnDoubleSpace;
             finish.Enabled = writer.Mode != WritingMode.Off && _autoLayout.Enabled;
+            capitals.Checked = writer.CapitalizeAfterStop;
+            capitals.Enabled = finish.Enabled;
             status.Text = !_autoLayout.Enabled || !_autoLayout.IsAvailable ? "Автоисправление выключено" :
                 writer.Mode == WritingMode.Off ? "Проверка письма выключена" :
                 writer.Failed || writer.Mode == WritingMode.Extended && writer.PunctuationFailed

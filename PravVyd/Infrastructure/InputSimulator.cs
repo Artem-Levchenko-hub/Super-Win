@@ -11,6 +11,12 @@ public static class InputSimulator
 
     public static void SendCtrlV() => SendCtrlCombo(NativeMethods.VK_V);
 
+    internal static bool TryLetter(char letter)
+    {
+        NativeMethods.INPUT[] keys = [UnicodeKey(letter, false), UnicodeKey(letter, true)];
+        return NativeMethods.SendInput(2, keys, Marshal.SizeOf<NativeMethods.INPUT>()) >= 1;
+    }
+
     /// <summary>Одна очередь ввода: между удалением, словом и пробелом не вклинится следующая буква.</summary>
     public static bool TryReplaceWord(string replacement, int? removeCount = null)
     {
@@ -73,6 +79,37 @@ public static class InputSimulator
         if (appendSpace) Press(NativeMethods.VK_SPACE);
         return NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>())
             >= inputs.Length - 1;
+    }
+
+    // Выделяем только заменяемую букву. Если редактор отверг заглавную, исходная всё ещё
+    // выделена. Стрелка влево в обоих случаях возвращает каретку к началу этой буквы.
+    internal static bool TryCapitals(WritingEdit edit, int offset)
+    {
+        int suffix = edit.Before.Length - offset;
+        if (suffix is <= 0 or > RussianPunctuation.MaxSuffix || !edit.CapitalsOnly(offset)) return false;
+        var inputs = new NativeMethods.INPUT[12 * suffix + 2];
+        int pos = 0;
+        void Press(ushort vk)
+        {
+            inputs[pos++] = Key(vk, false, ReplacementTag);
+            inputs[pos++] = Key(vk, true, ReplacementTag);
+        }
+        for (int i = 0; i < suffix; i++) Press(NativeMethods.VK_LEFT);
+        for (int i = offset; i < edit.After.Length; i++)
+        {
+            if (edit.Before[i] != edit.After[i])
+            {
+                inputs[pos++] = Key(NativeMethods.VK_SHIFT, false, ReplacementTag);
+                Press(NativeMethods.VK_RIGHT);
+                inputs[pos++] = Key(NativeMethods.VK_SHIFT, true, ReplacementTag);
+                inputs[pos++] = UnicodeKey(edit.After[i], false);
+                inputs[pos++] = UnicodeKey(edit.After[i], true);
+                Press(NativeMethods.VK_LEFT);
+            }
+            Press(NativeMethods.VK_RIGHT);
+        }
+        Press(NativeMethods.VK_SPACE);
+        return NativeMethods.SendInput((uint)pos, inputs, Marshal.SizeOf<NativeMethods.INPUT>()) >= pos - 1;
     }
 
     private static NativeMethods.INPUT UnicodeKey(char ch, bool keyUp) => new()

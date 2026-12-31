@@ -17,6 +17,10 @@ public sealed class AutoLayoutService : IDisposable
     private readonly AutoLayoutPhrase _phrase = new();
     private sealed record DeferredWord(string Original, ContextWord Alternative, Task<TextInputGuard.Match> Check);
     private DeferredWord? _deferred;
+    private sealed record CaseExample(int[] Field, string Text);
+    private CaseExample? _example;
+    private int[]? _caseField;
+    private long _lastTyped;
     private DispatcherTimer _expiry = null!;
     private readonly TextInputGuard _guard = new();
     private IntPtr _hook;
@@ -62,7 +66,7 @@ public sealed class AutoLayoutService : IDisposable
         _dictionary = dict;
         _word = new AutoLayoutWord(dict);
         FinishOnDoubleSpace = settings.FinishOnDoubleSpace;
-        Writing = new WritingAssistant(dict, settings.Writing);
+        Writing = new WritingAssistant(dict, settings.Writing) { CapitalizeAfterStop = settings.CapitalizeAfterStop };
         Learning = dict.Learning;
         _proc = HookCallback;
 
@@ -136,6 +140,7 @@ public sealed class AutoLayoutService : IDisposable
         Writing.Clear();
         _expiry.Stop();
         _deferred = null;
+        _example = null;
         _continuation = null;
     }
 
@@ -174,11 +179,18 @@ public sealed class AutoLayoutService : IDisposable
         if (target != _target)
         {
             Reset();
+            if (target.Window != _target.Window || target.Focus != _target.Focus) _caseField = null;
             _target = target;
         }
         if (target == default || target.Window == Volatile.Read(ref _reviewWindow))
             return false;
 
+        long now = Environment.TickCount64;
+        bool paused = _lastTyped != 0 && now - _lastTyped >= 120;
+        _lastTyped = now;
+        if (paused && vk != NativeMethods.VK_BACK && Language(target.Layout) == Russian &&
+            !AcceptsCapitals(_guard.ReadyField) && Writing.Mode != WritingMode.Off)
+            ConfirmCaseAfterPause();
         var pending = _afterReplacement;
         _afterReplacement = null;
         if (vk == NativeMethods.VK_BACK)
@@ -202,6 +214,8 @@ public sealed class AutoLayoutService : IDisposable
                         && (_start is null || _start != _continuation))
                         ClearPhrase();
                 }
+                if (!shift && !caps && Language(target.Layout) == Russian && TryBeginSentence(target, vk))
+                    return true;
                 _guard.Prepare();
             }
             _word.Append(vk, shift, caps);
@@ -212,6 +226,63 @@ public sealed class AutoLayoutService : IDisposable
             }
         }
         return false;
+    }
+
+    // Поля с масками могут молча выбрасывать заглавные. Разрешаем правки регистра
+    // лишь после подтверждённой русской заглавной, уже введённой в этот же редактор.
+    private bool AcceptsCapitals(int[]? field) => field != null && field.AsSpan().SequenceEqual(_caseField);
+
+    private void RememberCaseExample(string word, int[]? field)
+    {
+        var prior = _example;
+        _example = null;
+        if (field == null || AcceptsCapitals(field) || Writing.Mode == WritingMode.Off ||
+            !RussianPunctuation.IsWord(word.TrimEnd(',', '.', '?', '!'))) return;
+        if (word[0] is >= 'А' and <= 'Я' or 'Ё')
+            _example = new CaseExample(field, word);
+        else if (prior != null && field.AsSpan().SequenceEqual(prior.Field) &&
+                 prior.Text.Length + 1 + word.Length <= RussianPunctuation.MaxSuffix)
+            _example = new CaseExample(field, prior.Text + " " + word);
+    }
+
+    // Проверяем то, что поле действительно сохранило после паузы с последнего
+    // нажатия. Фильтр может удалять прописные с задержкой после всего слова.
+    private void ConfirmCaseAfterPause()
+    {
+        if (_guard.ReadyField is not { } field) return;
+        bool prior = _example != null && field.AsSpan().SequenceEqual(_example.Field);
+        string? partial = _word.Original(true);
+        if (partial == null && !_word.IsEmpty) return;
+        if (!prior && (partial == null || partial[0] is not (>= 'А' and <= 'Я' or 'Ё'))) return;
+        string prefix = prior ? _example!.Text + (partial == null ? "" : " ") : "";
+        int revision = InputRevision;
+        var match = _guard.Verify(partial ?? " ", true, prefix, field, out _, endOnly: true);
+        if (InputRevision == revision && match.PrefixMatches && field.AsSpan().SequenceEqual(match.Field))
+        {
+            _caseField = field;
+            _example = null;
+        }
+    }
+
+    // В начало нового слова отправляем сразу одну букву в правильном регистре.
+    // Для этого не выделяем и не удаляем содержимое поля. В середине текста не вмешиваемся.
+    private bool TryBeginSentence(InputTarget target, int vk)
+    {
+        if (Writing.Field is not { } field ||
+            Writing.CapitalAfter(LayoutConverter.ReadKey(vk, false, false).Russian, field) is not { } stroke)
+            return false;
+        if (!AcceptsCapitals(field)) return false;
+        int revision = InputRevision;
+        var match = _guard.Verify(" ", true, stroke.Tail, field, out _, endOnly: true);
+        if (!match.PrefixMatches || !field.AsSpan().SequenceEqual(match.Field) ||
+            !Enabled || InputRevision != revision || target != InputTarget.Current(Volatile.Read(ref _revision)) ||
+            target.IsEdit && (!NativeMethods.TryGetSelection(target.Focus, out var pos, out var end) ||
+                pos != end || pos != _start) ||
+            !InputSimulator.TryLetter(stroke.Upper)) return false;
+        _caseField = field;
+        _example = null;
+        _word.Append(vk, shift: true, caps: false);
+        return true;
     }
 
     private void Defer(string original, ContextWord alternative, Task<TextInputGuard.Match>? check)
@@ -251,6 +322,8 @@ public sealed class AutoLayoutService : IDisposable
             return false;
         }
 
+        if (russian) RememberCaseExample(original, _guard.ReadyField);
+
         // Завершение фоновой проверки ничего не печатает. Её результат можно использовать
         // только на следующем пробеле, с новой сверкой всей фразы и фокуса.
         if (_deferred is { } prior)
@@ -264,7 +337,7 @@ public sealed class AutoLayoutService : IDisposable
 
         var alternative = direct is null ? _dictionary.InContext(original, russian) : null;
         var edit = _phrase.Prefix.Length == 0
-            ? Writing.Plan(original, russian, direct, _guard.ReadyField) : null;
+            ? Writing.Plan(original, russian, direct, _guard.ReadyField, places: AcceptsCapitals(_guard.ReadyField)) : null;
         if (edit is null && alternative is { } candidate && _phrase.Prefix.Length == 0)
         {
             // Одного спорного слова недостаточно для замены. Первый пробел пропускаем сразу.
@@ -354,8 +427,9 @@ public sealed class AutoLayoutService : IDisposable
     private bool TryFinish(InputTarget target, WritingEdit edit)
     {
         // Завершаем только ту же фразу в том же поле, включая уже введённый первый пробел.
+        int revision = InputRevision;
         var match = _guard.Verify(" ", true, edit.Before[..^1], Writing.Field, out _);
-        if (match.Field is null || !match.PrefixMatches || !match.Field.AsSpan().SequenceEqual(Writing.Field) ||
+        if (revision != InputRevision || match.Field is null || !match.PrefixMatches || !match.Field.AsSpan().SequenceEqual(Writing.Field) ||
             target.IsEdit && (!NativeMethods.TryGetSelection(target.Focus, out var start, out var end) ||
                 start != end || start != _continuation))
         {
@@ -371,6 +445,8 @@ public sealed class AutoLayoutService : IDisposable
         int growth = edit.After.Length - edit.Before.Length;
         bool insert = edit.InsertionsOnly(offset);
         bool clipped = Writing.Clipped;
+        // При двойном пробеле первый пробел уже принят. Отсчёт идёт от проверенной позиции.
+        uint? caret = finish ? _continuation : _start + (uint)typed + 1;
         ClearPhrase();
         if (growth > 0 && !insert || finish && (!FinishOnDoubleSpace || growth < 0) ||
             target.IsEdit && !NativeMethods.CanApplyWriting(target.Focus, growth, !finish) ||
@@ -378,13 +454,17 @@ public sealed class AutoLayoutService : IDisposable
             return false;
 
         int suffix = edit.Before.Length - offset;
-        bool sent = insert
+        bool capitals = !finish && edit.CapitalsOnly(offset);
+        if (capitals && !AcceptsCapitals(field)) return false;
+        bool sent = capitals
+            ? InputSimulator.TryCapitals(edit, offset)
+            : insert
             ? InputSimulator.TryInsertions(edit, offset, appendSpace: !finish)
             : InputSimulator.TryReplaceWord(finish ? edit.After[offset..^1] : edit.After[offset..], suffix);
         if (!sent)
             return false;
 
-        _afterReplacement = target.IsEdit && !finish ? (uint)((long)_start!.Value + typed + growth + 1) : null;
+        _afterReplacement = target.IsEdit && caret is { } at ? (uint)((long)at + growth) : null;
         _continuation = _afterReplacement;
         Writing.Applied(edit.After, russian, field, clipped, finish);
         if (Writing.HasContext) _expiry.Start();

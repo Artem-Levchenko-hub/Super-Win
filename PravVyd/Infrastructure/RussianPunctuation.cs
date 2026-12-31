@@ -5,6 +5,18 @@ internal static class RussianPunctuation
 {
     public const int MaxSuffix = 64;
 
+    internal static bool EndsSentence(string word)
+    {
+        if (word[^1] != '.') return word[^1] is '?' or '!';
+        if (word.Length == 2 && char.IsUpper(word[0]) && word[0] != 'Я') return false;
+        return word.ToLowerInvariant() is not ("г." or "гг." or "ул." or "им." or "стр." or "рис." or "обл."
+            or "д." or "кв." or "корп." or "руб." or "тыс." or "млн." or "мин." or "сек." or "ч." or "см."
+            or "т." or "т.е." or "т.к." or "т.д." or "т.п." or "др." or "напр." or "п." or "т.н."
+            or "янв." or "фев." or "февр." or "мар." or "апр." or "июн." or "июл." or "авг."
+            or "сен." or "сент." or "окт." or "нояб." or "ноя." or "дек." or "пер." or "просп." or "пос."
+            or "оф." or "пл." or "наб." or "тел." or "эт." or "проф." or "акад." or "доц.");
+    }
+
     // Смотрим на всю фразу, но исправляем только недавний, проверяемый редактором хвост.
     // Сначала вычисляем позиции в исходном тексте, затем вставляем справа налево.
     internal static string? Insert(string text, ReadOnlySpan<MarkScores> scores, bool extended,
@@ -44,7 +56,7 @@ internal static class RussianPunctuation
             int seen = scores.Length - i - 1;
             var score = seen > 0 ? scores[i] : default;
             bool rightMarked = !char.IsLetter(text[ends[i + 1] - 1]);
-            var mark = Choose(words, i, score, seen, at == rule, extended, final, clipped, rightMarked);
+            var mark = Choose(words, i, score, seen, at == rule, extended, final, clipped, rightMarked, result[^1] == '.');
             if (mark == null) continue;
             result = result.Insert(at, mark);
             inserted++;
@@ -89,6 +101,9 @@ internal static class RussianPunctuation
 
     private static bool IsIdiom(string previous, string left, string right, string next)
     {
+        if (right is "как" && next is "будто" && (Pronoun(left) || left is "это" or "всё" or "все" or "тут"))
+            return true;
+        if (right is "будто" && left is "как") return true;
         if (right is "что" && (left is "так" or "пока" or "только" or "разве" or "вот" or "кое" or "мало"
             or "ну" or "ни" or "за" or "на" or "про" or "если" or "хоть" or "чуть" ||
             next is "угодно" or "ли" or "ни" or "попало" or "к" or "за" or "то" or "бы"))
@@ -117,11 +132,13 @@ internal static class RussianPunctuation
     }
 
     private static string? Choose(string[] words, int i, MarkScores score, int seen,
-        bool rule, bool extended, bool final, bool clipped, bool rightMarked)
+        bool rule, bool extended, bool final, bool clipped, bool rightMarked, bool statement)
     {
         string prev = i > 0 ? words[i - 1] : "";
         string left = words[i], right = words[i + 1];
         string next = i + 2 < words.Length ? words[i + 2] : "";
+        if (right == "и" && next == "так" && i + 3 < words.Length && words[i + 3] is "далее" or "дальше")
+            return null;
         bool beginning = !clipped && i == 0;
         // «Сделай так, как я прошу», но «сделай так как можно быстрее» и «так как уже поздно».
         if (left == "так" && right == "как" && (Pronoun(next) || next is "мне" or "вам" or "нам") &&
@@ -129,12 +146,52 @@ internal static class RussianPunctuation
                 or "так" or "же" or "точно" or "работает" or "работало" or "будет") return ",";
         if (left == "что" && prev == "если" && i == 1 && !clipped && (Pronoun(right) || Request(right)))
             return ",";
+        if (right == "пока" && left is "может" or "могут" or "можно" or "нужно" or "должно" or "будет" or "будут"
+            or "работает" or "работало" or "жду" or "подожди" or "подожду")
+        {
+            var verb = next == "не" ? i + 3 < words.Length ? words[i + 3] : "" : next;
+            if (verb.Length == 0 || verb == "что" || Infinitive(verb)) return null;
+            if (next == "не" && (prev == "так" && left is "будет" or "будут" ||
+                left is "жду" or "подожди" or "подожду" ||
+                score.Comma >= .6f || verb is "закончится" or "появится" or "получится" or "заработает")) return ",";
+        }
+        if (right == "и" && Pronoun(next) && i > 1 && !clipped && Pronoun(words[0]) &&
+            words[1] is "знаю" or "знаешь" or "знаем" or "помню" or "понимаю" or "видел" or "вижу" or "слышал")
+            for (int j = 2; j < i; j++)
+                if (words[j] is "кому" or "где" or "кто" or "кого" or "что" or "зачем" or "когда" or "как" or "чем")
+                    return null;
         if (IsIdiom(prev, left, right, next)) return null;
         if (rule) return ",";
         if (Preposition(left) || left is "и" or "или" or "но" or "а" or "же" or "не" or "ни" or "либо" or "что"
             or "если" or "когда" or "как" or "чтобы" or "почему" or "где" or "чем" or "это" or "потому") return null;
 
         // Для частых однозначных конструкций ответ не зависит от скорости вычислений.
+        if (beginning && left is "кайф" or "супер" or "круто" or "окей" or "спасибо" or "отлично"
+            or "здорово" or "хорошо" or "ладно" &&
+            (right is "теперь" or "давай" or "давайте" or "тогда" or "наконец-то" or "сейчас" or "попробуем"
+                or "где-то" or "почему-то" or "значит" or "уже" or "ещё" or "еще" || Request(right)) &&
+            (Request(right) || right is "давай" or "давайте" or "попробуем" || Pronoun(next) ||
+                next is "всё" or "все" or "это" or "получилось" or "заработало" or "сработало" or "запятые" or "знаки" ||
+                left is "окей" or "ладно" && next.Length > 0))
+            return ",";
+        if (right is "как" && next is "будто")
+        {
+            if (left is "чувствую" or "казалось" or "кажется" or "ощущение" or "впечатление" or "чувство"
+                or "похоже" or "сказал" or "вижу") return ",";
+            if (left is "выглядит" or "выглядело" or "выглядел" or "выглядела" or "выглядели")
+                return i + 3 < words.Length && Pronoun(words[i + 3]) ? "," : null;
+        }
+        if (right == "пока" && Pronoun(next) && left is "будет" or "будут" or "подожди" or "ждём" or "ждем"
+            or "жди" or "жду" or "подожду" or "подождём" or "подождем" or "работает" or "работало") return ",";
+        if (right is "что" && next.Length > 0 && left is "ощущение" or "впечатление" or "чувство" or "мысль"
+            or "надежда" or "уверенность" or "вероятность" or "подозрение" or "опасение" or "подозреваю"
+            or "чувствую" or "замечаю" or "оказалось" or "понимаешь" or "обнаружил" or "вижу" or "выходит")
+            return ",";
+        if (next is "ли" && right is "есть" or "будет" or "можно" or "нужно" or "стоит" or "надо" or "получится"
+            or "сможет" or "хватит" or "готов" or "готова" or "работает" or "правильно" or "запущен" &&
+            (Request(left) || left is "знаю" or "знаешь" or "знаем" or "узнать" or "понимаю" or "понять" or "интересно"
+                or "проверить" or "уточнить" or "разобраться" or "пожалуйста" or "уверен" or "уверена" or "понял"))
+            return ",";
         if (right == "пожалуйста" && Request(left)) return ",";
         if (left == "пожалуйста" && (beginning && Request(right) || Request(prev))) return ",";
         if (beginning && (left is "привет" or "здравствуйте" or "здравствуй" &&
@@ -171,6 +228,9 @@ internal static class RussianPunctuation
         if (right == "чтобы" && (Request(left) || left is "нужно" or "важно" or "надо" or "хочу" or "главное"))
             return ",";
         if (right == "зато" && left is not ("но" or "да")) return ",";
+        if (statement && right == "и" && !clipped && i >= 1 && i + 3 < words.Length && words[0] is "я" or "мы" &&
+            Pronoun(next) && !Pronoun(left) && !Preposition(left) && IndependentClauses(words, i + 1))
+            return ",";
         if (right == "а" && next is "потом" or "затем" or "также" or "теперь" or "еще" or "ещё" or "позже")
             return ",";
         if (right == "то" && i >= 2 && words[0] == "если" && next.Length > 0 && left is not "что" && !clipped)
@@ -253,6 +313,26 @@ internal static class RussianPunctuation
         (word.EndsWith("ть", StringComparison.Ordinal) || word.EndsWith("ться", StringComparison.Ordinal) ||
          word.EndsWith("сти", StringComparison.Ordinal) || word.EndsWith("зти", StringComparison.Ordinal));
 
+    // «Я проверил файл, и ты можешь открыть его». У однородных подлежащих и
+    // двух придаточных с общим союзом такого основания для запятой нет.
+    private static bool IndependentClauses(string[] words, int conjunction)
+    {
+        static bool Clause(string[] words, int start, int end)
+        {
+            int verb = start + 1;
+            while (verb < end && verb - start <= 2 &&
+                words[verb] is "не" or "уже" or "ещё" or "еще" or "сейчас" or "тоже" or "теперь" or "вчера") verb++;
+            return verb < end && RussianGrammar.IsPredicate(words[start], words[verb]);
+        }
+        if (!Clause(words, 0, conjunction) || !Clause(words, conjunction + 1, words.Length)) return false;
+        for (int k = 1; k < conjunction; k++)
+            if (Pronoun(words[k]) || Relative(words[k]) || words[k] is "и" or "или" or "а" or "но" or "если" or
+                "что" or "когда" or "как" or "чтобы" or "где" or "пока" or "хотя" or "зачем" or "почему" or "чем"
+                or "ли" or "кто" or "кем" or "ком" or "кого" or "кому" or "чего" or "чему" or "чём" or "чей"
+                or "какой" or "какая" or "какие" or "сколько" or "куда" or "откуда" or "насколько") return false;
+        return true;
+    }
+
     private static bool ConfidentComma(string[] words, int i, float chance, int seen, bool final)
     {
         if (chance < .40f) return false;
@@ -284,22 +364,60 @@ internal static class RussianPunctuation
         return chance >= (final ? .65f : seen >= 3 ? .72f : .90f);
     }
 
+    // Прогноз на первом слове мог не успеть к пробелу или быть неоднозначным.
+    // Повторяем проверку, пока начало следующей фразы находится в коротком хвосте.
+    internal static (int Offset, char Mark)? DelayedBoundary(string text, ReadOnlySpan<MarkScores> scores, bool clipped)
+    {
+        if (clipped || scores.Length < 4 || text.Length < 7 ||
+            text.AsSpan(1).IndexOfAnyInRange('А', 'Я') < 0) return null;
+        int end = text.Length;
+        for (int n = 1; n <= 4; n++)
+        {
+            int space = text.LastIndexOf(' ', end - 1);
+            if (space < 1 || space + 1 >= end || text.Length - space > MaxSuffix) return null;
+            if (char.IsUpper(text[space + 1]))
+            {
+                if (n == 1 || !char.IsLetter(text[end - 1])) return null;
+                int count = text.AsSpan(0, space).Count(' ') + 1;
+                // При запоздавшем прогнозе последнего слова ещё нет среди оценок.
+                if (scores.Length != count + n && scores.Length != count + n - 1 ||
+                    scores.Length < count + 2) return null;
+                char? mark = BeforeNewSentence(text[..space], text[(space + 1)..end], scores[..(count + 1)],
+                    false, continued: true);
+                return mark.HasValue ? (space, mark.Value) : null;
+            }
+            if (!char.IsLower(text[space + 1])) return null;
+            end = space;
+        }
+        return null;
+    }
+
     // Заглавная буква сама по себе может быть именем. Даже перед типичным началом
     // нового предложения нужно подтверждение от модели или законченный оборот.
-    internal static char? BeforeNewSentence(string text, string next, ReadOnlySpan<MarkScores> scores, bool clipped)
+    internal static char? BeforeNewSentence(string text, string next, ReadOnlySpan<MarkScores> scores, bool clipped,
+        bool continued = false)
     {
         if (clipped || text.Length == 0 || !char.IsLetter(text[^1]) ||
             next.Length == 0 || !char.IsUpper(next[0]) || !text.Any(char.IsLower)) return null;
         bool request = next is "Спасибо" or "Благодарю" or "Давай" or "Давайте" or "Проверь" or "Уточни" or "Найди"
             or "Посмотри" or "Напиши" or "Подскажи" or "Скажи" or "Сделай" or "Помоги" or "Привет" or "Здравствуйте";
         bool subject = next is "Я" or "Мы" or "Он" or "Она" or "Они" or "Ты" or "Это" or "Мне" or "Нам";
-        if (!request && !subject && next is not ("Потом" or "Теперь" or "Затем" or "Далее" or "Сначала" or "Дальше"
+        if (continued && subject && next is not ("Мне" or "Нам")) return null;
+        bool additional = continued && next is "Можете" or "Хочешь" or "Сколько" or "Какие" or "Какой" or "Ладно"
+            or "Просто" or "Получается" or "Завтра" or "Сегодня" or "Вчера" or "Дай" or "Пожалуйста" or "Хотел"
+            or "Поняла" or "Можем" or "Узнай" or "Покажи" or "Объясни" or "Расскажи" or "Хватит" or "Проверим";
+        if (!request && !subject && !additional && next is not ("Потом" or "Теперь" or "Затем" or "Далее" or "Сначала" or "Дальше"
             or "Сейчас" or "Почему" or "Зачем" or "Как" or "Что" or "Можешь" or "Сможешь" or "Можно"
             or "Нужно" or "Надо" or "Хочу" or "Кстати" or "Хорошо" or "Понял" or "Смотри" or "Есть")) return null;
         var words = text.ToLowerInvariant().Split(' ');
         if (words.Length is < 2 or > 31) return null;
         for (int i = 0; i < words.Length; i++) words[i] = words[i].TrimEnd(',', ':');
         string last = words[^1];
+        if (last is "раздел" or "строку" or "пункт" or "компания" or "словом" or "буква" or "букву" or "колонка"
+            or "группа" or "план" or "компанию" or "файл" or "файла" or "книга" or "называется" or "фильм" or "графа"
+            or "марки" or "команду" or "команда" or "говорит" or "страницу" or "кнопка" or "кнопку" or "игру"
+            or "видео" or "вариант" or "документ" or "документа" or "папку" or "папка" or "сериал" or "канал"
+            or "картину" or "картина" or "спектакль" or "роман" or "песню" or "статью" or "рассказ" or "пьесу") return null;
         if (Preposition(last) || Pronoun(last) || Request(last) || last is "и" or "а" or "но" or "или" or "если"
             or "что" or "чтобы" or "как" or "когда" or "не" or "так" or "ли" or "же" or "из" or "это" or "название"
             or "фраза" or "слово" or "слова" or "проект" or "книгу" or "текст" or "почти" or "вопрос" or "знаю"
@@ -309,6 +427,10 @@ internal static class RussianPunctuation
         bool joint = scores.Length == words.Length + 1;
         var score = joint ? scores[^2] : default;
         float boundary = score.Period + score.Question + score.Exclamation;
+        if (continued)
+            return joint && next is not ("Как" or "Что") && score.Comma < .32f && boundary >= .30f &&
+                boundary > Math.Max(Math.Max(score.Plain, score.Comma), Math.Max(score.Dash, score.Colon))
+                ? EndMark(text, words, score, clipped: false) : null;
         if (!idiom && (!joint || next is "Как" or "Что" || score.Comma >= .32f ||
             boundary <= Math.Max(score.Plain, Math.Max(score.Dash, score.Colon)) ||
             boundary < (request ? .22f : subject ? .38f : .59f)))
@@ -350,6 +472,8 @@ internal static class RussianPunctuation
                 a == "пожалуйста" && Request(b)) return '.';
             if (a is "кто" or "почему" or "где" or "куда" or "зачем" or "сколько" or "откуда" or "какой"
                 or "какая" or "какие" or "какое" or "чем" or "насколько" or "разве" or "неужели") return '?';
+            if (a is "где-то" or "почему-то" or "когда-то" or "куда-то" or "откуда-то" or "зачем-то" &&
+                !words.Contains("ли")) return '.';
             if (a == "как" && b is not ("только" or "обычно" or "всегда" or "будто" or "раз" or "минимум"
                 or "правило" or "же" or "говорится" or "известно" or "видно" or "хорошо" or "прекрасно")
                 && !(b == "я" && words.Length > 2 && words[2] is "понимаю" or "понял" or "поняла" or "сказал" or "говорил")) return '?';

@@ -181,6 +181,17 @@ internal static class RussianGrammar
         _ => Gender.Unknown,
     };
 
+    internal static bool IsPredicate(string subject, string verb)
+    {
+        var person = GetPerson(subject);
+        if (person == Person.None) return false;
+        if (ChangePresent(verb, person) == verb) return true;
+        if (person is Person.I or Person.You)
+            return ChangePast(verb, Gender.Masculine, includeCurrent: true) == verb ||
+                ChangePast(verb, Gender.Feminine, includeCurrent: true) == verb;
+        return ChangePast(verb, SubjectGender(subject), includeCurrent: true) == verb;
+    }
+
     private static string? ChangePresent(ReadOnlySpan<char> word, Person person)
     {
         // Эти формы могут вводить реплику или быть вводными даже при пропущенных запятых.
@@ -259,7 +270,7 @@ internal static class RussianGrammar
         };
     }
 
-    private static string? ChangePast(ReadOnlySpan<char> word, Gender gender)
+    private static string? ChangePast(ReadOnlySpan<char> word, Gender gender, bool includeCurrent = false)
     {
         if (gender == Gender.Unknown || word.IsEmpty || word is "было")
             return null;
@@ -281,7 +292,7 @@ internal static class RussianGrammar
         {
             // Написание «е» вместо «ё» в правильной форме сохраняем.
             if (gender == Gender.Masculine && word is "пришел" or "ушел" or "пошел" or "нашел")
-                return null;
+                return includeCurrent ? word.ToString() : null;
             return ByGender(irregular, gender);
         }
 
@@ -301,7 +312,7 @@ internal static class RussianGrammar
             Gender.Plural => "и",
             _ => "",
         };
-        return word[stem.Length..].SequenceEqual(ending) ? null : string.Concat(stem, ending);
+        return !includeCurrent && word[stem.Length..].SequenceEqual(ending) ? null : string.Concat(stem, ending);
     }
 
     private static Gender NounGender(ReadOnlySpan<char> word) => word switch

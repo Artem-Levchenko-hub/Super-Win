@@ -16,10 +16,10 @@ public partial class TextReviewWindow : Window
     private readonly Func<string, bool> _copy;
     private readonly SemaphoreSlim _serial = new(1);
     private readonly SolidColorBrush _highlight = new(Color.FromRgb(191, 240, 219));
-    private CancellationTokenSource? _pending;
+    private CancellationTokenSource? _pending, _styling;
     private RussianTextReview? _review;
     private bool _extended, _closed;
-    private string? _ready;
+    private string? _ready, _checked, _variant;
 
     internal TextReviewWindow(WordDictionary dictionary, Func<WritingMode> mode,
         Action<IntPtr> excludeWindow, Func<string, bool> copy)
@@ -48,6 +48,7 @@ public partial class TextReviewWindow : Window
     {
         _closed = true;
         _pending?.Cancel();
+        _styling?.Cancel();
         _excludeWindow(IntPtr.Zero);
         base.OnClosed(e);
     }
@@ -62,7 +63,9 @@ public partial class TextReviewWindow : Window
     private async void Recheck()
     {
         _pending?.Cancel();
-        _ready = null;
+        _styling?.Cancel();
+        _styling = null;
+        _ready = _checked = _variant = null;
         Copy.IsEnabled = false;
         Copy.Content = "Скопировать";
         string text = Original.Text;
@@ -71,6 +74,8 @@ public partial class TextReviewWindow : Window
         bool tooLong = text.Length > RussianTextReview.MaxLength;
         _extended = _mode() == WritingMode.Extended;
         bool useModel = _extended;
+        StyleBar.Visibility = useModel && LocalStyleEditor.Available ? Visibility.Visible : Visibility.Collapsed;
+        SetStyleMode(false);
         Counter.Text = $"{text.Length:N0} / {RussianTextReview.MaxLength:N0}";
         Example.Visibility = text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         Hint.Visibility = text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -103,12 +108,8 @@ public partial class TextReviewWindow : Window
             finally { _serial.Release(); }
             if (_closed || token.IsCancellationRequested) return;
 
-            ShowResult(text, result);
-            _ready = result;
-            Copy.IsEnabled = true;
-            Empty.Visibility = Visibility.Collapsed;
-            Status.Text = useModel && _review?.ModelFailed == true ? "Модель недоступна. Сработали правила" :
-                result == text ? "Предложений нет" : "Проверьте выделенные места";
+            _checked = result;
+            ShowChecked();
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception)
@@ -121,6 +122,99 @@ public partial class TextReviewWindow : Window
         {
             if (_pending == pending) _pending = null;
         }
+    }
+
+    private void SetStyleMode(bool showing)
+    {
+        AfterLabel.Text = showing ? "Вариант стиля" : "После проверки";
+        Legend.Visibility = showing ? Visibility.Hidden : Visibility.Visible;
+        bool allowed = Original.Text.Length <= LocalStyleEditor.MaxLength;
+        StyleAction.IsEnabled = _checked != null && allowed && StyleBar.Visibility == Visibility.Visible;
+        StyleAction.Content = showing ? "Вернуть правки" : _variant != null ? "Показать вариант" : "Улучшить стиль";
+        StyleHint.Text = showing ? "Сверьте смысл с оригиналом" :
+            !allowed ? "Вставьте до 1 800 знаков" : "Gemma · до 1 800 знаков";
+        Copy.Content = "Скопировать";
+    }
+
+    private void ShowChecked()
+    {
+        if (_checked is not { } result) return;
+        string text = Original.Text;
+        _ready = result;
+        SetStyleMode(false);
+        Copy.IsEnabled = true;
+        Empty.Visibility = Visibility.Collapsed;
+        Status.Text = _extended && _review?.ModelFailed == true ? "Модель недоступна. Сработали правила" :
+            result == text ? "Правок нет" : "Проверьте выделенные места";
+        ShowResult(text, result);
+    }
+
+    private async void Style_Click(object sender, RoutedEventArgs e)
+    {
+        if (_styling != null)
+        {
+            _styling.Cancel();
+            _styling = null;
+            ShowChecked();
+            return;
+        }
+        if (_checked == null || _closed || _mode() != WritingMode.Extended) return;
+        if (_variant != null)
+        {
+            if (_ready == _variant) ShowChecked();
+            else ShowVariant(_variant);
+            return;
+        }
+        var source = Original.Text;
+        using var request = _styling = new CancellationTokenSource();
+        var token = request.Token;
+        _ready = null;
+        Copy.IsEnabled = false;
+        Copy.Content = "Скопировать";
+        StyleAction.Content = "Отменить";
+        StyleHint.Text = "Gemma редактирует…";
+        Status.Text = "Пока показаны обычные правки";
+        try
+        {
+            var variant = await Task.Run(async () =>
+            {
+                var draft = await LocalStyleEditor.RewriteAsync(source, token);
+                var polished = new RussianTextReview(_dictionary, false).Check(draft, false, token);
+                return LocalStyleEditor.Acceptable(source, polished) ? polished : draft;
+            }, token);
+            if (_closed || token.IsCancellationRequested || _styling != request) return;
+            if (_mode() != WritingMode.Extended) { Recheck(); return; }
+            if (variant == _checked || variant == source)
+            {
+                ShowChecked();
+                StyleHint.Text = "Других предложений нет";
+                return;
+            }
+            _variant = variant;
+            ShowVariant(variant);
+        }
+        catch (Exception ex)
+        {
+            if (_closed || token.IsCancellationRequested || _styling != request) return;
+            ShowChecked();
+            StyleHint.Text = ex is System.IO.InvalidDataException ? "Вариант не прошёл проверку" :
+                ex is OperationCanceledException ? "Время ожидания истекло" : "Редактор недоступен";
+        }
+        finally
+        {
+            if (_styling == request) _styling = null;
+        }
+    }
+
+    private void ShowVariant(string result)
+    {
+        _ready = result;
+        SetStyleMode(true);
+        Lines.Inlines.Clear();
+        Lines.Inlines.Add(new Run(result));
+        Result.ScrollToHome();
+        Copy.IsEnabled = true;
+        Status.Text = "Оригинал сохранён в этом окне";
     }
 
     private void ShowResult(string source, string result)

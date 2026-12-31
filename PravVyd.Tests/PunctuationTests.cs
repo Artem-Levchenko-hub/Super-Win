@@ -118,6 +118,62 @@ internal static class PunctuationTests
         Type("Мне нравиться проект", "Мне нравится проект");
         Type("У нас не получиться", "У нас не получится");
         Type("Он как то странно работает", "Он как-то странно работает");
+        Type("пока не ставиться", "пока не ставится");
+        Type("ну пока не ставиться, проверю позже", "ну пока не ставится, проверю позже");
+        Type("запятая не ставиться", "запятая не ставится");
+        Type("у меня не ставиться", "у меня не ставится");
+        Type("эта программа может не ставиться", "эта программа может не ставиться");
+        Type("знак может пока не ставиться", "знак может пока не ставиться");
+        Type("знаки не должны ставиться здесь", "знаки не должны ставиться здесь");
+        Type("должен ставится вопрос", "должен ставиться вопрос");
+        Type("запятая будет ставиться автоматически", "запятая будет ставиться автоматически");
+        Type("ничего не раотает", "ничего не работает");
+        Type("есть ощущение что не раотает", "есть ощущение, что не работает", predict: false);
+        Type("мне кажется что всё работает", "мне кажется, что всё работает");
+        Type("Кайф где то получилось но не всегда", "Кайф, где-то получилось, но не всегда");
+        Type("где то запятые уже стоят", "где-то запятые уже стоят.", true);
+        Type("где то самое письмо", "где то самое письмо?", true);
+        Type("Где то окно которое я открыл", "Где то окно, которое я открыл?", true);
+        Type("почему то программа зависает", "почему-то программа зависает.", true);
+        Type("не знаю есть ли ответ", "не знаю, есть ли ответ.", true);
+        Type("круто работает", "круто работает");
+        Type("Класс уже написал контрольную", "Класс уже написал контрольную.", true);
+        Type("Кайф уже прошёл", "Кайф уже прошёл.", true);
+        Type("Спасибо ещё раз", "Спасибо ещё раз.", true);
+        Type("Так будет пока не найдём причину", "Так будет, пока не найдём причину.", true);
+        Type("Так будет пока не решим проблему", "Так будет, пока не решим проблему.", true);
+        Type("Я буду дома и ты сможешь зайти?", "Я буду дома и ты сможешь зайти?");
+        Type("Почему то сработало, а это нет", "Почему то сработало, а это нет?", true);
+        Type("Почему то работает, а это нет", "Почему то работает, а это нет?", true);
+        Type("где-то запятые есть но не везде", "где-то запятые есть, но не везде.", true);
+        Type("Это не значит что надо всё исправить", "Это не значит, что надо всё исправить.", true);
+        Type("есть ощущение что программа не работает", "есть ощущение, что программа не работает.", true, predict: false);
+        Type("почему у меня не ставиться запятая", "почему у меня не ставится запятая?", true);
+        Type("должно ли ставиться тире", "должно ли ставиться тире?", true);
+        Type("Файл пока грузиться не будет", "Файл пока грузиться не будет.", true);
+        Type("Должна запятая автоматически ставиться перед союзом?", "Должна запятая автоматически ставиться перед союзом?");
+        Type("Может ли запятая не ставиться", "Может ли запятая не ставиться?", true);
+        Type("может ли пока не ставиться запятая", "может ли пока не ставиться запятая?", true);
+        Type("почему то самое приложение не работает", "почему то самое приложение не работает?", true);
+        Type("супер теперь всё работает", "супер, теперь всё работает");
+        Type("спасибо теперь всё работает", "спасибо, теперь всё работает");
+        Type("я чувствую как будто что-то мешает", "я чувствую, как будто что-то мешает");
+        Type("он как будто устал", "он как будто устал");
+        Type("Лицо выглядело как будто восковым", "Лицо выглядело как будто восковым.", true);
+        Type("Так и будет пока мы не исправим ошибку", "Так и будет, пока мы не исправим ошибку.", true);
+        Type("Так будет пока не исправим ошибку", "Так будет, пока не исправим ошибку.", true);
+        Type("А почему то было бесплатным, а это платным?", "А почему то было бесплатным, а это платным?");
+        Type("Я проверил файл и ты можешь открыть его", "Я проверил файл, и ты можешь открыть его.", true, predict: false);
+        Type("Я уже пишу и ты читаешь", "Я уже пишу, и ты читаешь.", true);
+        Type("Я и ты работаем дома", "Я и ты работаем дома.", true);
+        Type("Я проверил файл и открыл его", "Я проверил файл и открыл его.", true);
+        Type("Я знаю что он работает и ты работаешь", "Я знаю, что он работает и ты работаешь.", true, predict: false);
+        Type("Я знаю, кому он звонил и ты писал.", "Я знаю, кому он звонил и ты писал.");
+        Type("Ты будешь дома и я смогу зайти?", "Ты будешь дома и я смогу зайти?");
+        Type("Я знаю, кому звонил и ты писал.", "Я знаю, кому звонил и ты писал.", predict: false);
+        Type("подожди пока я закончу", "подожди, пока я закончу.", true);
+        Type("проверь пожалуйста есть ли ошибки", "проверь, пожалуйста, есть ли ошибки");
+        Type("я знаю что хочу и что мне нужно", "я знаю, что хочу и что мне нужно");
         Type("Что то пошло не так", "Что-то пошло не так");
         Type("Кто то прислал письмо", "Кто-то прислал письмо");
         Type("Из за дождя", "Из-за дождя");
@@ -180,6 +236,25 @@ internal static class PunctuationTests
             "no speculative stop on unfinished prediction");
         expect(RussianPunctuation.BeforeNewSentence("Я закончил работу", "Теперь", certain, true) is null,
             "no automatic stop in truncated context");
+        MarkScores[] later = [default, default, new(.03f, 0, 0, 0, .61f, 0, .32f), default, default];
+        var plain = "Я закончил работу";
+        var two = plain + " Теперь проверь";
+        expect(RussianPunctuation.DelayedBoundary(two, later, false) == (plain.Length, '.'),
+            "capitalized starter and another word");
+        expect(RussianPunctuation.DelayedBoundary(two + " результат", later, false) == (plain.Length, '.'),
+            "previous forecast includes one word after the capitalized starter");
+        expect(RussianPunctuation.DelayedBoundary(two, later, true) is null &&
+            RussianPunctuation.DelayedBoundary(two, later[..4], false) is null &&
+            RussianPunctuation.DelayedBoundary(two, [], false) is null, "no early or truncated boundary");
+        foreach (string phrase in new[] { "Я закончил работу, Теперь проверь", "Я закончил работу теперь проверь",
+            "Я люблю город Нижний новгород", "Я открыл папку Сегодня утром", "Я нажал кнопку Проверь меня",
+            "Я хочу сказать Вам спасибо", "Я читал книгу Сначала подумай", "Я закончил работу Теперь, проверь",
+            "Я закончил работу Теперь Проверь", "Я не знаю Как ответить" })
+            expect(RussianPunctuation.DelayedBoundary(phrase, later, false) is null, $"protected from late break [{phrase}]");
+        later[2] = new(.43f, 0, 0, 0, .40f, 0, .17f);
+        expect(RussianPunctuation.DelayedBoundary(two, later, false) is null, "do not turn a likely comma into a full stop");
+        later[2] = new(0, 0, 0, 0, .31f, 0, .69f);
+        expect(RussianPunctuation.DelayedBoundary(two, later, false) is null, "respect higher plain score after more words");
         foreach (var (source, next) in new[] { ("Я люблю город", "Москву"), ("Я не знаю", "Что"),
             ("Я закончил работу", "теперь"), ("Я ЗАКОНЧИЛ РАБОТУ", "Теперь"), ("Я открываю проект", "Это"),
             ("Я написал в", "Мы"), ("Я хочу сказать", "Вам") })
@@ -191,8 +266,54 @@ internal static class PunctuationTests
         expect(writer.Finish(field) is { Before: "как дела ", After: "как дела? " }, "keep a single trailing space");
         writer.Applied("как дела? ", true, field, finish: true);
         expect(writer.Finish(field) is null && !writer.HasContext, "clear completed sentence");
+        using (var capitals = new WritingAssistant(dictionary, WritingMode.Extended) { CapitalizeAfterStop = true })
+        {
+            capitals.Remember("кино.", true, field);
+            var ticket = capitals.CapitalAfter('з', field);
+            expect(ticket is { Tail: "кино.", Lower: 'з', Upper: 'З' }, "single uppercase keystroke after a stop");
+            expect(new WritingEdit("живу в россии", "живу в России").CapitalsOnly(7), "letter selection for place name");
+            expect(!new WritingEdit("кино. доброе", "кино. Добрые").CapitalsOnly(6), "other letters are not capitalization");
+            expect(capitals.Plan("забронировать", true, null, field) is null, "never retype completed word to capitalize");
+            expect(capitals.Plan("Пожалуста", true, null, field)?.After == "Пожалуйста", "new sentence spelling");
+            expect(capitals.Plan("пожалуста", true, null, field)?.After == "пожалуйста", "spelling in case-limited field");
+            expect(capitals.CapitalAfter('о', [1, 8]) is null, "capitalization tied to original field");
+            expect(capitals.CapitalAfter('i', field) is null, "no English keystroke rewrite");
+            expect(capitals.CapitalAfter('Э', field) is null, "manual uppercase untouched");
+            capitals.Remember("Забронировать", true, field);
+            expect(capitals.CapitalAfter('с', field) is null, "one capital per sentence");
+            capitals.Applied("мы приехали! ", true, field, finish: true);
+            expect(capitals.CapitalAfter('с', field)?.Upper == 'С', "capital after double space");
+            capitals.Remember("придёшь?", true, field);
+            expect(capitals.CapitalAfter('я', field)?.Upper == 'Я', "one letter start");
+            expect(capitals.CapitalAfter('ё', field)?.Upper == 'Ё', "letter yo");
+            capitals.Clear();
+            expect(capitals.CapitalAfter('у', field) is null, "clear after moved caret");
+            foreach (string end in new[] { "ул.", "руб.", "г.", "др.", "А.", "пример,", "v2.0.", "123.",
+                "янв.", "февр.", "авг.", "сент.", "дек.", "акад." })
+            {
+                capitals.Remember(end, true, field);
+                expect(capitals.CapitalAfter('у', field) is null, $"ignore abbreviation or fragment [{end}]");
+            }
+            capitals.Remember("готово.", true, field);
+            capitals.CapitalizeAfterStop = false;
+            expect(capitals.CapitalAfter('с', field) is null, "capitalization disabled");
+        }
         writer.Remember("он учиться", true, field);
         expect(writer.Finish(field)?.After == "он учится. ", "explicit finish resolves ambiguous soft sign");
+        writer.Remember("подруга сейчас учиться в", true, field, restart: true);
+        expect(writer.Plan("китае", true, null, field, places: false) is null, "case-limited field keeps lowercase");
+        expect(writer.Plan("китае.", true, null, field, places: false)?.After == "подруга сейчас учится в китае.",
+            "case-limited field still checks grammar");
+        expect(writer.Plan("Китае", true, null, field) == null, "more context needed for inverted infinitive");
+        expect(writer.Plan("китае,", true, null, field)?.After == "подруга сейчас учиться в Китае,", "comma can start a parenthesis");
+        writer.Remember("подруга сейчас учиться в Китае, и", true, field, restart: true);
+        expect(writer.Plan("она", true, null, field)?.After == "подруга сейчас учится в Китае, и она", "new subject confirms clause");
+        writer.Remember("подруга сейчас учиться в", true, field, restart: true);
+        writer.Remember("Китае", true, field);
+        expect(writer.Finish(field)?.After == "подруга сейчас учится в Китае. ", "double space confirms study");
+        expect(writer.Plan("не", true, null, field) == null, "possible inverted negation");
+        writer.Remember("не", true, field);
+        expect(writer.Plan("хочет", true, null, field) == null, "inverted infinitive preserved");
         writer.Remember("он учиться пришёл", true, field, restart: true);
         expect(writer.Finish(field)?.After == "он учиться пришёл. ", "preserve infinitive when followed by purpose verb");
         writer.Remember("ты", true, field, restart: true);

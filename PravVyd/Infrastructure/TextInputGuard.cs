@@ -37,11 +37,11 @@ internal sealed class TextInputGuard
     public int[]? ReadyField => Origin is { IsCompletedSuccessfully: true } ? Origin.Result.Field : null;
 
     public Match Verify(string original, bool verifyText, string prefix, int[]? previousField,
-        out Task<Match>? delayed)
+        out Task<Match>? delayed, bool endOnly = false)
     {
         // Даже в нативном Edit замена нескольких слов требует точного совпадения всего суффикса.
-        var query = QueryAsync(verifyText || prefix.Length > 0 ? original : null, prefix, previousField);
-        var timeout = _firstCheck ? 120 : prefix.Length > 0 ? 90 : 60;
+        var query = QueryAsync(verifyText || prefix.Length > 0 ? original : null, prefix, previousField, endOnly);
+        var timeout = endOnly ? 35 : _firstCheck ? 120 : prefix.Length > 0 ? 90 : 60;
         _firstCheck = false;
         delayed = query.Wait(timeout) ? null : query;
         return delayed is null ? query.Result : default;
@@ -52,20 +52,33 @@ internal sealed class TextInputGuard
     public async Task<bool> MatchesAsync(string original) =>
         (await QueryAsync(original).ConfigureAwait(false)).Field is not null;
 
-    private Task<Match> QueryAsync(string? original, string prefix = "", int[]? previousField = null)
+    private Task<Match> QueryAsync(string? original, string prefix = "", int[]? previousField = null, bool endOnly = false)
     {
         // Зависший редактор не должен блокировать клавиатуру и накапливать запросы.
         var origin = Origin;
         if (origin is null)
             return Task.FromResult(default(Match));
-        var query = Task.Run(async () => (await origin.ConfigureAwait(false)).Field is { } id
-            ? Check(original, id, id.AsSpan().SequenceEqual(previousField) ? prefix : "") : default);
+        var query = Task.Run(async () =>
+        {
+            if ((await origin.ConfigureAwait(false)).Field is not { } id) return default;
+            var expected = id.AsSpan().SequenceEqual(previousField) ? prefix : "";
+            var match = Check(original, id, expected, endOnly, out var incomplete);
+            // Chromium может ещё не отразить последний физический пробел в дереве UIA.
+            // Повторно сверяем всё поле в пределах исходного лимита времени.
+            if (incomplete && !endOnly)
+            {
+                await Task.Delay(4).ConfigureAwait(false);
+                match = Check(original, id, expected, false, out _);
+            }
+            return match;
+        });
         _pending = query;
         return query;
     }
 
-    private static Match Check(string? original, int[] id, string prefix)
+    private static Match Check(string? original, int[] id, string prefix, bool endOnly, out bool incomplete)
     {
+        incomplete = false;
         try
         {
             var field = AutomationElement.FocusedElement;
@@ -85,6 +98,11 @@ internal sealed class TextInputGuard
             if (caret.CompareEndpoints(TextPatternRangeEndpoint.Start, caret, TextPatternRangeEndpoint.End) != 0
                 || caret.GetAttributeValue(TextPattern.IsReadOnlyAttribute) is true)
                 return default;
+            // В однострочном поле Chromium последний пробел иногда уже за концом
+            // DocumentRange. Пробел и слово перед ним всё равно проверяем буквально.
+            if (endOnly && caret.CompareEndpoints(TextPatternRangeEndpoint.End,
+                    ((TextPattern)pattern).DocumentRange, TextPatternRangeEndpoint.End) < 0)
+                return default;
 
             // Не читаем документ. При расхождении в начале допустима только замена текущего слова.
             var length = prefix.Length + original.Length;
@@ -93,6 +111,8 @@ internal sealed class TextInputGuard
             // Chromium в contenteditable показывает только что набранный пробел как U+00A0.
             // Исключение только для этого одного символа при завершении проверенной фразы.
             bool trailingBlank = original == " " && prefix.Length > 0 && text.EndsWith('\u00a0');
+            incomplete = original == " " && prefix.Length > 0 && (text == prefix || text.Length == length &&
+                (!text.StartsWith(prefix, StringComparison.Ordinal) || !trailingBlank && !text.EndsWith(' ')));
             if (text.Length != -moved || !trailingBlank && !text.EndsWith(original, StringComparison.Ordinal) ||
                 AutomationElement.FocusedElement is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
                 return default;

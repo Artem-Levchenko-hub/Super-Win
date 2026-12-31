@@ -28,6 +28,7 @@ public sealed class AppSettings
     public bool LearnLayoutWords { get; set; }
     public WritingMode Writing { get; set; } = WritingMode.Economy;
     public bool FinishOnDoubleSpace { get; set; } = true;
+    public bool CapitalizeAfterStop { get; set; } = true;
 }
 
 public enum WritingMode { Off, Economy, Extended }

@@ -17,7 +17,7 @@ internal static class RussianWritingRules
     }
 
     public static string? Correct(string text, bool extended, ReadOnlySpan<MarkScores> scores = default,
-        bool clipped = false)
+        bool clipped = false, bool pending = false, bool places = true)
     {
         if (text.Length is 0 or > MaxLength)
             return null;
@@ -47,7 +47,8 @@ internal static class RussianWritingRules
             if (comma >= 0 && changed.Length < text.Length) changed = changed.Insert(comma, ",");
             return changed;
         }
-        return RussianGrammar.Correct(text, extended) ??
+        return RussianConversation.Correct(text, extended, clipped, pending, places) ??
+            RussianGrammar.Correct(text, extended) ??
             RussianPunctuation.Insert(text, scores, extended, clipped: clipped, rule: comma);
     }
 
@@ -101,6 +102,11 @@ internal static class RussianWritingRules
             "здраствуйте" or "здравствуте" => "здравствуйте",
             "здраствуй" => "здравствуй",
             "пожалуста" or "пожалуйсто" => "пожалуйста",
+            "раотает" or "рабтает" or "рабоатет" or "рабоает" or "работет" => "работает",
+            "раотают" or "рабтают" or "рабоают" => "работают",
+            "раотать" or "рабтать" or "рабоать" => "работать",
+            "раотал" or "рабтал" => "работал",
+            "раотала" or "рабтала" => "работала",
             "спосибо" or "спсибо" => "спасибо",
             "извените" => "извините",
             "извени" => "извини",
@@ -209,6 +215,37 @@ internal static class RussianWritingRules
             return null;
 
         var previous = words.Length > 1 && words[^2].IsPlain ? words[^2].Read(lower) : default;
+        // «Пока не ставится» и «может пока не ставиться» отличаются управляющим глаголом.
+        if (word is "ставиться" or "ставится" or "грузиться" or "грузится" or "крепиться" or "крепится")
+        {
+            int k = words.Length - 2;
+            if (previous is "не") k--;
+            bool adverb = k >= 0 && words[k].IsPlain && words[k].Read(lower) is "пока" or "сейчас" or "теперь"
+                or "вообще" or "никак" or "всё" or "все" or "автоматически" or "иногда" or "почему-то";
+            if (adverb) k--;
+            var subject = k >= 0 && words[k].IsPlain ? words[k].Read(lower) : default;
+            if (NeedsInfinitive(subject) || subject is "может" or "мог" or "могла" or "могло" or "могли"
+                or "должен" or "должна" or "должно" or "должны" or "перестал" or "перестало" or "перестала")
+                return word.EndsWith("тся", StringComparison.Ordinal) ? string.Concat(word[..^2], "ься") : null;
+            // «Файл пока грузиться не будет». В незаконченной утвердительной фразе
+            // управляющее слово может быть справа. В вопросе оно часто стоит до подлежащего.
+            if (previous is not "не" && last.IsPlain) return null;
+            for (int j = k - 1; j >= 0 && words[j].IsPlain; j--)
+            {
+                var earlier = words[j].Read(lower);
+                if (earlier is "что" or "если" or "когда" or "почему" or "как") break;
+                if (NeedsInfinitive(earlier) || earlier is "может" or "мог" or "могла" or "могло" or "могли"
+                    or "перестал" or "перестало" or "перестала") return null;
+            }
+            bool finiteSubject = subject is "он" or "она" or "оно" or "это" or "запятая" or "точка" or "знак" or "тире"
+                or "программа" or "приложение" or "модель" or "версия" or "игра" or "обновление" or "файл" or "сайт"
+                or "страница" or "проект" or "ничего" or "всё" or "все" or "почему" ||
+                k >= 1 && words[k - 1].IsPlain && words[k - 1].Read(lower) is "у" &&
+                subject is "меня" or "нас" or "вас" or "них" or "тебя" or "него" or "нее" or "неё";
+            if (word.EndsWith("ться", StringComparison.Ordinal) &&
+                (finiteSubject || previous is "не" && adverb && (subject.IsEmpty || subject is "ну" or "но" or "а")))
+                return string.Concat(word[..^3], "ся");
+        }
         if (word is "получиться" && words.Length >= 3)
         {
             int who = words.Length - (previous is "не" or "всё" or "все" or "точно" or "тоже" ? 3 : 2);
@@ -289,10 +326,15 @@ internal static class RussianWritingRules
         var word = last.Read(lower);
         var prev = previous.Read(lower);
         if (left.IsPlain && previous.IsPlain && prev is "то" &&
-            (left.Read(lower) is "как" && word is "раз" or "сейчас" or "странно" or "плохо" or "недавно" or "давно" ||
+            (left.Read(lower) is "где" or "почему" or "куда" or "когда" or "зачем" or "откуда" &&
+                word is "я" or "ты" or "мы" or "он" or "она" or "они" or "вы" or "это" or "тут" or "там" or "здесь"
+                or "рядом" or "далеко" or "запятые" or "знаки" or "буквы" or "слова" or "ошибки" or "запятая"
+                or "страница" or "программа" or "приложения" or "сайт" or "файлы" or "пропал" or "был" or "были" or "была" ||
+             left.Read(lower) is "где" && word is "снова" or "уже" or "ещё" or "еще" or "работает" or "сработало"
+                or "получилось" or "пропало" or "появилось" or "сломалось" or "можно" or "нельзя" or "есть" or "так" or "около" ||
+             left.Read(lower) is "как" && word is "раз" or "сейчас" or "странно" or "плохо" or "недавно" or "давно" ||
              left.Read(lower) is "что" && word is "пошло" or "случилось" or "произошло" or "сломалось" or "изменилось" ||
-             left.Read(lower) is "кто" && word is "сказал" or "сделал" or "прислал" or "написал" or "звонил" ||
-             left.Read(lower) is "почему" or "зачем" or "откуда" && word is "я" or "ты" or "он" or "она" or "мы" or "они" or "это"))
+             left.Read(lower) is "кто" && word is "сказал" or "сделал" or "прислал" or "написал" or "звонил"))
             return new Edit(left.End, previous.Start, "-");
         if (previous.IsPlain && prev is "и" && left.IsPlain &&
             left.Read(lower) is "одно" && word is "тоже")
@@ -391,7 +433,7 @@ internal static class RussianWritingRules
                 if ((howClause || connector is "почему" or "где" or "когда" or "зачем" or "куда" or "насколько") &&
                     before is "подскажи" or "покажи" or "объясни" or "проверь" or "посмотри" or "расскажи"
                         or "напиши" or "скажи" or "узнай" or "выясни" or "понимаю" or "понять" or "знаю" &&
-                    next is not ("есть" or "можно" or "надо" or "нужно" or "следует" or "угодно" or "попало"
+                    next is not ("есть" or "можно" or "надо" or "нужно" or "следует" or "угодно" or "попало" or "то" or "нибудь"
                         or "обычно" or "всегда" or "раньше" or "будто" or "бы" or "раз"))
                     return previous.End;
                 // Косвенные падежи часто зависят от предлога: «во время которого»,

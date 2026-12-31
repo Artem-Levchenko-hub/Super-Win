@@ -123,6 +123,8 @@ foreach (var keys in new[] { "", "a", "f", "ns", "lf", "it.", "hello", "Hello,",
 
 foreach (var keys in new[] { "ghbdtn", "vbh", "k.,k.", "rfr", "ghbdtn!", "j,d", "ntcn", "here" })
     Check(keys, null, ru: true);
+foreach (var abbr in new[] { "ул.", "янв.", "февр.", "акад.", "пер.", "просп.", "кв.", "руб." })
+    Check(LayoutConverter.Convert(abbr), null, ru: true);
 
 Type("ghb");
 word.Reset();
@@ -364,6 +366,7 @@ finally
 
 WritingRulesTests.Run(Expect);
 GrammarTests.Run(Expect);
+ConversationTests.Run(Expect);
 PunctuationTests.Run(standard, Expect);
 TextReviewTests.Run(standard, Expect);
 NeuralTests.Run(standard, Expect);

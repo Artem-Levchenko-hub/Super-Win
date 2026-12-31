@@ -14,7 +14,7 @@ internal sealed class RussianTextReview(WordDictionary dictionary, bool useModel
         if (source.Length > MaxLength) throw new ArgumentOutOfRangeException(nameof(source));
         var result = new StringBuilder(source.Length);
         int position = 0, sentenceStart = 0;
-        bool beginning = true;
+        bool beginning = true, afterStop = false;
         while (position < source.Length)
         {
             token.ThrowIfCancellationRequested();
@@ -23,6 +23,7 @@ internal sealed class RussianTextReview(WordDictionary dictionary, bool useModel
                 if (source[position] is '\r' or '\n')
                 {
                     beginning = true;
+                    afterStop = false;
                     sentenceStart = position + 1;
                 }
                 result.Append(source[position++]);
@@ -33,7 +34,16 @@ internal sealed class RussianTextReview(WordDictionary dictionary, bool useModel
             var first = source[position..end];
             if (!RussianToken(first))
             {
-                result.Append(first);
+                // Узкое исключение для названия в русской фразе. Ссылки, команды и имена файлов не трогаем.
+                if (complete && !beginning && first.TrimEnd(',', '.', '!', '?') is "wechat" or "WeChat" or "Wechat" &&
+                    RussianContext(source, position) && !source.AsSpan(end).TrimStart().StartsWith("-", StringComparison.Ordinal))
+                {
+                    result.Append("WeChat").Append(first.AsSpan(6));
+                    int next = SkipSpaces(source, end);
+                    if (first.Length == 6 && (source.AsSpan(next).StartsWith("но ", StringComparison.Ordinal) ||
+                        source.AsSpan(next).StartsWith("а ", StringComparison.Ordinal))) result.Append(',');
+                }
+                else result.Append(first);
                 position = end;
                 if (complete && !beginning && IsNumber(first))
                 {
@@ -41,7 +51,7 @@ internal sealed class RussianTextReview(WordDictionary dictionary, bool useModel
                     if (after == source.Length || source[after] is '\r' or '\n')
                         result.Append(MixedEnding(source[sentenceStart..position]));
                 }
-                beginning = EndsSentence(first);
+                afterStop = beginning = RussianPunctuation.EndsSentence(first);
                 if (beginning) sentenceStart = position;
                 continue;
             }
@@ -73,14 +83,23 @@ internal sealed class RussianTextReview(WordDictionary dictionary, bool useModel
                 edited = RestoreSpaces(string.Join(' ', words), edited, spaces);
             if (!beginning && complete && lineEnd && !ended && char.IsLetter(edited[^1]))
                 edited += MixedEnding(source[sentenceStart..position]);
-            if (complete && beginning && words.Count >= 2 && char.IsLower(edited[0]))
+            if (complete && beginning && (words.Count >= 2 || afterStop || ended) && char.IsLower(edited[0]))
                 result.Append(char.ToUpperInvariant(edited[0])).Append(edited, 1, edited.Length - 1);
             else
                 result.Append(edited);
-            beginning = ended && EndsSentence(words[^1]);
+            afterStop = beginning = ended && RussianPunctuation.EndsSentence(words[^1]);
             if (beginning) sentenceStart = position;
         }
         return result.ToString();
+    }
+
+    private static bool RussianContext(string text, int position)
+    {
+        var prefix = text.AsSpan(0, position).TrimEnd();
+        int space = prefix.LastIndexOfAny(' ', '\t', '\n');
+        return prefix[(space + 1)..].ToString().ToLowerInvariant() is
+            "в" or "через" or "мессенджер" or "мессенджере" or "приложении" or "есть" or "используют"
+            or "используем" or "макса" or "работает" or "из" or "про";
     }
 
     // Числа и сокращения делят окно модели, но не обязательно заканчивают предложение.
@@ -133,15 +152,6 @@ internal sealed class RussianTextReview(WordDictionary dictionary, bool useModel
         return RussianPunctuation.IsWord(letters) && word.Length - letters.Length <= 2;
     }
 
-    private static bool EndsSentence(string word)
-    {
-        if (word[^1] != '.') return word[^1] is '?' or '!';
-        if (word.Length == 2 && char.IsUpper(word[0]) && word[0] != 'Я') return false;
-        return word.ToLowerInvariant() is not ("г." or "гг." or "ул." or "им." or "стр." or "рис." or "обл."
-            or "д." or "кв." or "корп." or "руб." or "тыс." or "млн." or "мин." or "сек." or "ч." or "см."
-            or "т." or "т.е." or "т.к." or "т.д." or "т.п." or "др." or "напр." or "п." or "т.н.");
-    }
-
     private static string RestoreSpaces(string normalized, string edited, Dictionary<int, string> spaces)
     {
         var output = new StringBuilder();
@@ -176,14 +186,27 @@ internal sealed class RussianTextReview(WordDictionary dictionary, bool useModel
         var corrected = new List<string>(words.Count);
         var ready = new StringBuilder();
         int from = 0, length = 0;
-        foreach (var word in words)
+        for (int current = 0; current < words.Count; current++)
         {
             token.ThrowIfCancellationRequested();
+            var word = words[current];
             if (complete && beginning && from == 0 && corrected.Count >= 2 && char.IsUpper(word[0]))
             {
                 string prefix = string.Join(' ', corrected);
                 string next = word.TrimEnd(',', '.', '?', '!');
-                if (RussianPunctuation.BeforeNewSentence(prefix, next, Predict(prefix + " " + next), false) is char mark)
+                var boundary = RussianPunctuation.BeforeNewSentence(prefix, next, Predict(prefix + " " + next), false);
+                if (boundary is null && useModel && current + 1 < words.Count && next == word)
+                {
+                    int right = 1;
+                    while (right < 4 && current + right < words.Count && char.IsLower(words[current + right][0])) right++;
+                    if (right >= 2)
+                    {
+                        string phrase = prefix + " " + string.Join(' ', words.GetRange(current, right));
+                        if (RussianPunctuation.DelayedBoundary(phrase, Predict(phrase), false) is { } delayed &&
+                            delayed.Offset == prefix.Length) boundary = delayed.Mark;
+                    }
+                }
+                if (boundary is char mark)
                 {
                     corrected[^1] += mark;
                     ready.Append(Punctuate(corrected, true, false, token)).Append(' ');
@@ -195,7 +218,8 @@ internal sealed class RussianTextReview(WordDictionary dictionary, bool useModel
             length += word.Length + 1;
             while (corrected.Count - from > 30 || length > 420) length -= corrected[from++].Length + 1;
             var input = string.Join(' ', corrected.GetRange(from, corrected.Count - from));
-            string? proposal = RussianWritingRules.Correct(input, true, clipped: !beginning || from != 0);
+            string? proposal = RussianWritingRules.Correct(input, true, clipped: !beginning || from != 0,
+                pending: current < words.Count - 1);
             if (proposal is null || new WritingEdit(input, proposal).ChangesPersonal(dictionary)) continue;
             corrected.RemoveRange(from, corrected.Count - from);
             corrected.AddRange(proposal.Split(' '));
