@@ -23,6 +23,7 @@ public sealed class AutoLayoutService : IDisposable
     private long _lastTyped;
     private DispatcherTimer _expiry = null!;
     private readonly TextInputGuard _guard = new();
+    private readonly List<int[]> _overtype = new();
     private IntPtr _hook;
     private volatile bool _enabled;
     private int _revision;
@@ -164,6 +165,26 @@ public sealed class AutoLayoutService : IDisposable
         if (vk is NativeMethods.VK_SHIFT or NativeMethods.VK_LSHIFT or NativeMethods.VK_RSHIFT
             or NativeMethods.VK_CAPITAL)
             return false;
+
+        // В режиме замены запятая может затереть пробел. У UIA нет общего
+        // признака этого режима. Учитываем обычный Insert, но не Shift+Insert и Ctrl+Insert.
+        const int insertKey = 0x2D;
+        if (vk == insertKey && !shift && !Held(NativeMethods.VK_CONTROL) && !Held(NativeMethods.VK_MENU)
+            && !Held(NativeMethods.VK_LWIN) && !Held(NativeMethods.VK_RWIN))
+        {
+            // Несколько полей WPF или браузера могут делить одно окно HWND.
+            var before = InputTarget.Current(Volatile.Read(ref _revision));
+            _guard.Prepare();
+            if (before != default && _guard.Origin is { } check && check.Wait(60) &&
+                check.Result.Field is { } id && before == InputTarget.Current(Volatile.Read(ref _revision)))
+            {
+                int index = _overtype.FindIndex(f => id.AsSpan().SequenceEqual(f));
+                if (index >= 0) _overtype.RemoveAt(index);
+                else _overtype.Add(id);
+            }
+            Reset();
+            return false;
+        }
 
         if (Held(NativeMethods.VK_CONTROL) || Held(NativeMethods.VK_MENU)
             || Held(NativeMethods.VK_LWIN) || Held(NativeMethods.VK_RWIN)
@@ -386,7 +407,7 @@ public sealed class AutoLayoutService : IDisposable
         if (edit is { } correction)
         {
             if (match.PrefixMatches && (prefix.Length == 0 || match.Field.AsSpan().SequenceEqual(priorField)))
-                return ApplyWriting(target, correction, match.Field, original.Length, russian);
+                return ApplyWriting(target, correction, match.Field, match.LeftToRight, original.Length, russian);
             ClearPhrase();
             if (direct is null) return false;
         }
@@ -436,10 +457,11 @@ public sealed class AutoLayoutService : IDisposable
             ClearPhrase();
             return false;
         }
-        return ApplyWriting(target, edit, match.Field, 0, russian: true, finish: true);
+        return ApplyWriting(target, edit, match.Field, match.LeftToRight, 0, russian: true, finish: true);
     }
 
-    private bool ApplyWriting(InputTarget target, WritingEdit edit, int[] field, int typed, bool russian, bool finish = false)
+    private bool ApplyWriting(InputTarget target, WritingEdit edit, int[] field, bool? leftToRight,
+        int typed, bool russian, bool finish = false)
     {
         int offset = edit.Start;
         int growth = edit.After.Length - edit.Before.Length;
@@ -453,14 +475,19 @@ public sealed class AutoLayoutService : IDisposable
             !Enabled || Writing.Mode == WritingMode.Off || target != InputTarget.Current(Volatile.Read(ref _revision)))
             return false;
 
-        int suffix = edit.Before.Length - offset;
         bool capitals = !finish && edit.CapitalsOnly(offset);
         if (capitals && !AcceptsCapitals(field)) return false;
+        // У обычного EDIT нет атрибута TextFlowDirections. Проверяем стили окна.
+        const int rtlReading = 0x2000, rtlLayout = 0x400000;
+        bool arrows = (leftToRight ?? target.IsEdit) && (!target.IsEdit ||
+            (NativeMethods.GetWindowLong(target.Focus, NativeMethods.GWL_EXSTYLE) & (rtlReading | rtlLayout)) == 0);
+        if (!arrows && (insert || capitals) || insert && _overtype.Exists(id => field.AsSpan().SequenceEqual(id)))
+            return false;
         bool sent = capitals
-            ? InputSimulator.TryCapitals(edit, offset)
+            ? InputSimulator.TrySubstitutions(edit, offset)
             : insert
             ? InputSimulator.TryInsertions(edit, offset, appendSpace: !finish)
-            : InputSimulator.TryReplaceWord(finish ? edit.After[offset..^1] : edit.After[offset..], suffix);
+            : InputSimulator.TryReplaceFragment(edit, offset, finish, arrows);
         if (!sent)
             return false;
 

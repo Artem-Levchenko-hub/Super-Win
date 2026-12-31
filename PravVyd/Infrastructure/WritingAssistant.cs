@@ -37,6 +37,33 @@ internal readonly record struct WritingEdit(string Before, string After)
         return true;
     }
 
+    // Сохраняем одинаковый конец при правке предыдущего слова. При двойном
+    // пробеле первый пробел уже в поле, а конечный знак вставим отдельно.
+    internal (int Remove, string Text, int Keep, char? Mark)? Replacement(int offset, bool finish)
+    {
+        if ((uint)offset >= (uint)Before.Length || Before.Length - offset > RussianPunctuation.MaxSuffix ||
+            After.Length > Before.Length) return null;
+        int left = Before.Length, right = After.Length;
+        char? mark = null;
+        if (finish)
+        {
+            if (Before[^1] != ' ' || right < 2 || After[^1] != ' ' || After[^2] is not ('.' or '!' or '?'))
+                return null;
+            mark = After[^2];
+            left--;
+            right -= 2;
+        }
+        if (offset > right || offset > left) return null;
+        int keep = 0;
+        while (right > offset && left > offset && Before[left - 1] == After[right - 1])
+        {
+            left--;
+            right--;
+            keep++;
+        }
+        return (left - offset, After[offset..right], keep, mark);
+    }
+
     // Не перепечатываем начало фразы, которое используется только для проверки контекста.
     public int Start
     {

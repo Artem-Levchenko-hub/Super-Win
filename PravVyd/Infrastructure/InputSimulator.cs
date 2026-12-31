@@ -18,26 +18,50 @@ public static class InputSimulator
     }
 
     /// <summary>Одна очередь ввода: между удалением, словом и пробелом не вклинится следующая буква.</summary>
-    public static bool TryReplaceWord(string replacement, int? removeCount = null)
+    public static bool TryReplaceWord(string replacement, int? removeCount = null) =>
+        Replace(replacement, removeCount ?? replacement.Length, 0, null);
+
+    internal static bool TryReplaceFragment(WritingEdit edit, int offset, bool finish, bool arrows)
     {
-        // При правке орфографии и запятых длина исходного фрагмента может отличаться.
-        var remove = removeCount ?? replacement.Length;
+        if (edit.Replacement(offset, finish) is not { } part) return false;
+        if (arrows && part.Keep > 0)
+        {
+            if (part.Text.Length == 0)
+                return Replace("", part.Remove, part.Keep, part.Mark);
+            // При включённом Insert нельзя вводить букву перед сохранённым словом:
+            // выделяем только заменяемый символ. Иначе применяем исходный способ с конца.
+            if (!finish && part.Remove == 1 && part.Text.Length == 1)
+                return TrySubstitutions(edit, offset);
+        }
+        return TryReplaceWord(finish ? edit.After[offset..^1] : edit.After[offset..], edit.Before.Length - offset);
+    }
+
+    private static bool Replace(string replacement, int remove, int keep, char? mark)
+    {
         if (remove is < 0 or > 64 || replacement.Length > 72)
             return false;
-        var inputs = new NativeMethods.INPUT[(remove + replacement.Length + 1) * 2];
+        var inputs = new NativeMethods.INPUT[(keep * 2 + remove + replacement.Length + (mark.HasValue ? 3 : 1)) * 2];
         var pos = 0;
-        for (int i = 0; i < remove; i++)
+        void Press(ushort vk)
         {
-            inputs[pos++] = Key(NativeMethods.VK_BACK, keyUp: false, ReplacementTag);
-            inputs[pos++] = Key(NativeMethods.VK_BACK, keyUp: true, ReplacementTag);
+            inputs[pos++] = Key(vk, false, ReplacementTag);
+            inputs[pos++] = Key(vk, true, ReplacementTag);
         }
+        if (mark.HasValue) Press(NativeMethods.VK_BACK); // последний пробел
+        for (int i = 0; i < keep; i++) Press(NativeMethods.VK_LEFT);
+        for (int i = 0; i < remove; i++) Press(NativeMethods.VK_BACK);
         foreach (var ch in replacement)
         {
             inputs[pos++] = UnicodeKey(ch, keyUp: false);
             inputs[pos++] = UnicodeKey(ch, keyUp: true);
         }
-        inputs[pos++] = Key(NativeMethods.VK_SPACE, keyUp: false, ReplacementTag);
-        inputs[pos] = Key(NativeMethods.VK_SPACE, keyUp: true, ReplacementTag);
+        for (int i = 0; i < keep; i++) Press(NativeMethods.VK_RIGHT);
+        if (mark is char end)
+        {
+            inputs[pos++] = UnicodeKey(end, false);
+            inputs[pos++] = UnicodeKey(end, true);
+        }
+        Press(NativeMethods.VK_SPACE);
 
         // Если Windows заблокировала ввод, отдаём исходный пробел приложению.
         var sent = NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>());
@@ -81,12 +105,13 @@ public static class InputSimulator
             >= inputs.Length - 1;
     }
 
-    // Выделяем только заменяемую букву. Если редактор отверг заглавную, исходная всё ещё
-    // выделена. Стрелка влево в обоих случаях возвращает каретку к началу этой буквы.
-    internal static bool TryCapitals(WritingEdit edit, int offset)
+    // Если редактор отверг символ, исходный всё ещё выделен. Стрелка влево
+    // в обоих случаях возвращает каретку к началу заменяемого символа.
+    internal static bool TrySubstitutions(WritingEdit edit, int offset)
     {
         int suffix = edit.Before.Length - offset;
-        if (suffix is <= 0 or > RussianPunctuation.MaxSuffix || !edit.CapitalsOnly(offset)) return false;
+        if (offset < 0 || suffix is <= 0 or > RussianPunctuation.MaxSuffix || edit.Before.Length != edit.After.Length)
+            return false;
         var inputs = new NativeMethods.INPUT[12 * suffix + 2];
         int pos = 0;
         void Press(ushort vk)

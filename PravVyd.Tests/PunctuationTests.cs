@@ -215,6 +215,18 @@ internal static class PunctuationTests
         expect(!new WritingEdit("он", "она готова сегодня").InsertionsOnly(2), "bounded growth");
         expect(!new WritingEdit("пора", "прошла").InsertionsOnly(1), "not an insertion");
         expect(!edit.InsertionsOnly(-1) && !edit.InsertionsOnly(1000), "out of range");
+        var hyphen = new WritingEdit("Кайф где то получилось", "Кайф где-то получилось");
+        expect(hyphen.Replacement(hyphen.Start, false) == (1, "-", "то получилось".Length, (char?)null),
+            "keep already typed continuation when changing one separator");
+        var study = new WritingEdit("он учиться в Китае, и он", "он учится в Китае, и он");
+        expect(study.Replacement(study.Start, false) == (1, "", "ся в Китае, и он".Length, (char?)null),
+            "only delete the soft sign before a new clause");
+        var completed = new WritingEdit("она учиться в Китае ", "она учится в Китае. ");
+        expect(completed.Replacement(completed.Start, true) == (1, "", "ся в Китае".Length, (char?)'.'),
+            "preserve the last words and the space when completing the sentence");
+        expect(completed.Replacement(-1, true) == null && study.Replacement(study.Start, true) == null &&
+            new WritingEdit("а" + new string('б', 64), "в" + new string('б', 64)).Replacement(0, false) == null,
+            "do not move across invalid or overly long fragments");
 
         int[] field = [1, 42];
         using var writer = new WritingAssistant(dictionary, WritingMode.Extended);

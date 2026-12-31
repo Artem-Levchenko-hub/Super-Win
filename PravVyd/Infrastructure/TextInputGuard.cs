@@ -10,6 +10,23 @@ internal sealed class TextInputGuard
     private Task _pending = Task.CompletedTask;
     private bool _firstCheck = true;
 
+    // Получаем свойства вместе с фокусом в одном запросе UIA. Даже короткое «в» должно
+    // успеть подтвердить поле до пробела. Между нажатиями свойства не переиспользуем.
+    private static AutomationElement? ReadField(bool checkNavigation = false)
+    {
+        var request = new CacheRequest { TreeScope = TreeScope.Element };
+        request.Add(AutomationElement.IsPasswordProperty);
+        request.Add(AutomationElement.IsEnabledProperty);
+        if (checkNavigation)
+        {
+            request.Add(AutomationElement.FrameworkIdProperty);
+            request.Add(AutomationElement.ControlTypeProperty);
+        }
+        using var active = request.Activate();
+        var field = AutomationElement.FocusedElement;
+        return field is not null && !field.Cached.IsPassword && field.Cached.IsEnabled ? field : null;
+    }
+
     // В браузере несколько полей ввода делят один HWND. Сравниваем также идентификатор
     // элемента, полученный при начале слова. Запросы к редактору исполняются вне хука.
     public void Prepare()
@@ -21,9 +38,8 @@ internal sealed class TextInputGuard
         {
             try
             {
-                var field = AutomationElement.FocusedElement;
-                return field is null || field.Current.IsPassword || !field.Current.IsEnabled
-                    ? default : new Match(field.GetRuntimeId(), true);
+                var field = ReadField();
+                return field is null ? default : new Match(field.GetRuntimeId(), true);
             }
             catch (Exception)
             {
@@ -33,7 +49,7 @@ internal sealed class TextInputGuard
         _pending = Origin;
     }
 
-    internal readonly record struct Match(int[]? Field, bool PrefixMatches);
+    internal readonly record struct Match(int[]? Field, bool PrefixMatches, bool? LeftToRight = null);
     public int[]? ReadyField => Origin is { IsCompletedSuccessfully: true } ? Origin.Result.Field : null;
 
     public Match Verify(string original, bool verifyText, string prefix, int[]? previousField,
@@ -41,7 +57,7 @@ internal sealed class TextInputGuard
     {
         // Даже в нативном Edit замена нескольких слов требует точного совпадения всего суффикса.
         var query = QueryAsync(verifyText || prefix.Length > 0 ? original : null, prefix, previousField, endOnly);
-        var timeout = endOnly ? 35 : _firstCheck ? 120 : prefix.Length > 0 ? 90 : 60;
+        var timeout = endOnly ? 60 : _firstCheck || original == " " ? 120 : prefix.Length > 0 ? 90 : 60;
         _firstCheck = false;
         delayed = query.Wait(timeout) ? null : query;
         return delayed is null ? query.Result : default;
@@ -63,7 +79,7 @@ internal sealed class TextInputGuard
             if ((await origin.ConfigureAwait(false)).Field is not { } id) return default;
             var expected = id.AsSpan().SequenceEqual(previousField) ? prefix : "";
             var match = Check(original, id, expected, endOnly, out var incomplete);
-            // Chromium может ещё не отразить последний физический пробел в дереве UIA.
+            // WPF и Chromium могут ещё обрабатывать предыдущую автозамену или пробел.
             // Повторно сверяем всё поле в пределах исходного лимита времени.
             if (incomplete && !endOnly)
             {
@@ -81,9 +97,8 @@ internal sealed class TextInputGuard
         incomplete = false;
         try
         {
-            var field = AutomationElement.FocusedElement;
-            if (field is null || !Automation.Compare(id, field.GetRuntimeId())
-                || field.Current.IsPassword || !field.Current.IsEnabled)
+            var field = ReadField(checkNavigation: original != null && !endOnly);
+            if (field is null || !Automation.Compare(id, field.GetRuntimeId()))
                 return default;
             if (original is null)
                 return new Match(id, true);
@@ -108,15 +123,32 @@ internal sealed class TextInputGuard
             var length = prefix.Length + original.Length;
             var moved = caret.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -length);
             var text = caret.GetText(length + 1);
+            // Не судим о направлении по языку: в WPF и Chromium русская фраза
+            // может находиться в абзаце с обратным ходом стрелок.
+            bool? leftToRight = null;
+            if (!endOnly)
+            {
+                // В составном документе WPF направление фрагмента может отличаться
+                // от направления абзаца, по которому движется курсор.
+                if (field.Cached.FrameworkId == "WPF" && field.Cached.ControlType != ControlType.Edit)
+                    leftToRight = false;
+                else
+                {
+                    var flow = caret.GetAttributeValue(TextPattern.TextFlowDirectionsAttribute);
+                    if (flow != AutomationElement.NotSupported)
+                        leftToRight = flow is FlowDirections.Default;
+                }
+            }
             // Chromium в contenteditable показывает только что набранный пробел как U+00A0.
             // Исключение только для этого одного символа при завершении проверенной фразы.
             bool trailingBlank = original == " " && prefix.Length > 0 && text.EndsWith('\u00a0');
-            incomplete = original == " " && prefix.Length > 0 && (text == prefix || text.Length == length &&
-                (!text.StartsWith(prefix, StringComparison.Ordinal) || !trailingBlank && !text.EndsWith(' ')));
+            incomplete = original == " " && prefix.Length > 0 && (text.Length < length ||
+                text.Length == length && (!text.StartsWith(prefix, StringComparison.Ordinal) ||
+                    !trailingBlank && !text.EndsWith(' ')));
             if (text.Length != -moved || !trailingBlank && !text.EndsWith(original, StringComparison.Ordinal) ||
-                AutomationElement.FocusedElement is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
+                ReadField() is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
                 return default;
-            return new Match(id, text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal));
+            return new Match(id, text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal), leftToRight);
         }
         catch (Exception)
         {
