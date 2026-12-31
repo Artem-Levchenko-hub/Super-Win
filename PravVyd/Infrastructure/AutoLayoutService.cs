@@ -17,9 +17,13 @@ public sealed class AutoLayoutService : IDisposable
     private readonly AutoLayoutPhrase _phrase = new();
     private sealed record DeferredWord(string Original, ContextWord Alternative, Task<TextInputGuard.Match> Check);
     private DeferredWord? _deferred;
-    private sealed record CaseExample(int[] Field, string Text);
+    private sealed record CaseExample(Task<TextInputGuard.Match> Origin, string Text)
+    {
+        public int[]? Field => Origin.IsCompletedSuccessfully ? Origin.Result.Field : null;
+    }
     private CaseExample? _example;
     private int[]? _caseField;
+    private Task<TextInputGuard.Match>? _lateCapital;
     private long _lastTyped;
     private DispatcherTimer _expiry = null!;
     private readonly TextInputGuard _guard = new();
@@ -142,6 +146,7 @@ public sealed class AutoLayoutService : IDisposable
         _expiry.Stop();
         _deferred = null;
         _example = null;
+        _lateCapital = null;
         _continuation = null;
     }
 
@@ -216,6 +221,7 @@ public sealed class AutoLayoutService : IDisposable
         _afterReplacement = null;
         if (vk == NativeMethods.VK_BACK)
         {
+            _lateCapital = null;
             if (_word.IsEmpty)
                 ClearPhrase(); // Удалён пробел между словами.
             _word.Backspace();
@@ -237,7 +243,7 @@ public sealed class AutoLayoutService : IDisposable
                 }
                 if (!shift && !caps && Language(target.Layout) == Russian && TryBeginSentence(target, vk))
                     return true;
-                _guard.Prepare();
+                _guard.Prepare(_lateCapital ?? Writing.ConnectorCheck ?? _example?.Origin);
             }
             _word.Append(vk, shift, caps);
             if (Writing.NeedsPreview)
@@ -253,17 +259,22 @@ public sealed class AutoLayoutService : IDisposable
     // лишь после подтверждённой русской заглавной, уже введённой в этот же редактор.
     private bool AcceptsCapitals(int[]? field) => field != null && field.AsSpan().SequenceEqual(_caseField);
 
-    private void RememberCaseExample(string word, int[]? field)
+    private void RememberCaseExample(string word)
     {
         var prior = _example;
         _example = null;
-        if (field == null || AcceptsCapitals(field) || Writing.Mode == WritingMode.Off ||
+        var field = _guard.ReadyField;
+        if (_guard.Origin is not { } origin || AcceptsCapitals(field) || Writing.Mode == WritingMode.Off ||
             !RussianPunctuation.IsWord(word.TrimEnd(',', '.', '?', '!'))) return;
+        // «У меня» и «Я думаю»: пробел может прийти раньше ответа о поле.
+        // До подтверждения храним только одну начальную букву. Сама по себе
+        // она не разрешает замену: после паузы проверим поле и текст заново.
+        if (field is null && (word.Length != 1 || origin.IsCompletedSuccessfully && origin.Result.Field is null)) return;
         if (word[0] is >= 'А' and <= 'Я' or 'Ё')
-            _example = new CaseExample(field, word);
-        else if (prior != null && field.AsSpan().SequenceEqual(prior.Field) &&
+            _example = new CaseExample(origin, word);
+        else if (prior != null && field != null && field.AsSpan().SequenceEqual(prior.Field) &&
                  prior.Text.Length + 1 + word.Length <= RussianPunctuation.MaxSuffix)
-            _example = new CaseExample(field, prior.Text + " " + word);
+            _example = new CaseExample(origin, prior.Text + " " + word);
     }
 
     // Проверяем то, что поле действительно сохранило после паузы с последнего
@@ -277,7 +288,7 @@ public sealed class AutoLayoutService : IDisposable
         if (!prior && (partial == null || partial[0] is not (>= 'А' and <= 'Я' or 'Ё'))) return;
         string prefix = prior ? _example!.Text + (partial == null ? "" : " ") : "";
         int revision = InputRevision;
-        var match = _guard.Verify(partial ?? " ", true, prefix, field, out _, endOnly: true);
+        var match = _guard.Verify(partial ?? " ", true, prefix, field, out _, TextInputGuard.Purpose.ConfirmEnd);
         if (InputRevision == revision && match.PrefixMatches && field.AsSpan().SequenceEqual(match.Field))
         {
             _caseField = field;
@@ -294,7 +305,7 @@ public sealed class AutoLayoutService : IDisposable
             return false;
         if (!AcceptsCapitals(field)) return false;
         int revision = InputRevision;
-        var match = _guard.Verify(" ", true, stroke.Tail, field, out _, endOnly: true);
+        var match = _guard.Verify(" ", true, stroke.Tail, field, out _lateCapital, TextInputGuard.Purpose.ConfirmEnd);
         if (!match.PrefixMatches || !field.AsSpan().SequenceEqual(match.Field) ||
             !Enabled || InputRevision != revision || target != InputTarget.Current(Volatile.Read(ref _revision)) ||
             target.IsEdit && (!NativeMethods.TryGetSelection(target.Focus, out var pos, out var end) ||
@@ -343,7 +354,7 @@ public sealed class AutoLayoutService : IDisposable
             return false;
         }
 
-        if (russian) RememberCaseExample(original, _guard.ReadyField);
+        if (russian) RememberCaseExample(original);
 
         // Завершение фоновой проверки ничего не печатает. Её результат можно использовать
         // только на следующем пробеле, с новой сверкой всей фразы и фокуса.
@@ -357,8 +368,18 @@ public sealed class AutoLayoutService : IDisposable
         }
 
         var alternative = direct is null ? _dictionary.InContext(original, russian) : null;
+        var delayedCapital = _lateCapital;
+        _lateCapital = null;
+        var wordField = _guard.ReadyField;
+        bool places = AcceptsCapitals(wordField);
         var edit = _phrase.Prefix.Length == 0
-            ? Writing.Plan(original, russian, direct, _guard.ReadyField, places: AcceptsCapitals(_guard.ReadyField)) : null;
+            ? Writing.Plan(original, russian, direct, wordField, places: places) : null;
+        // У орфографии и смены раскладки приоритет. Если проверка ещё идёт,
+        // строим лишь предложение. Verify дождётся пары в рамках бюджета пробела.
+        var retry = edit is null && delayedCapital is not null && russian && AcceptsCapitals(Writing.Field) &&
+            direct is null && alternative is null && _phrase.Prefix.Length == 0
+            ? Writing.CapitalOnSpace(original) : null;
+        edit ??= retry;
         if (edit is null && alternative is { } candidate && _phrase.Prefix.Length == 0)
         {
             // Одного спорного слова недостаточно для замены. Первый пробел пропускаем сразу.
@@ -371,8 +392,10 @@ public sealed class AutoLayoutService : IDisposable
         if (edit is null && direct is null && alternative is null && !learn)
         {
             // Для обычного слова достаточно фоновой проверки поля. Не задерживаем пробел.
-            _phrase.Resolve(original, null, null, _guard.ReadyField, prefixMatches: true);
-            Writing.Remember(original, russian, _guard.ReadyField);
+            var ready = _guard.ReadyField;
+            _phrase.Resolve(original, null, null, ready, prefixMatches: true);
+            if (ready != null || !russian || !Writing.DeferConnector(original, _guard.Origin))
+                Writing.Remember(original, russian, ready);
             _continuation = _start + (uint)original.Length + 1;
             if (_phrase.Field is not null || Writing.HasContext)
                 _expiry.Start();
@@ -383,9 +406,12 @@ public sealed class AutoLayoutService : IDisposable
         // Всегда проверяем защиту поля и фокус. Для обучения дополнительно сверяем само слово.
         var prefix = edit is { } proposed ? proposed.Before[..^original.Length] : learn ? "" : _phrase.Prefix;
         var priorField = edit is not null ? Writing.Field : _phrase.Field;
+        int revision = InputRevision;
         var match = _guard.Verify(original, edit is not null || !target.IsEdit || direct is null,
-            prefix, priorField, out var delayed);
-        if (match.Field is null)
+            prefix, priorField, out var delayed,
+            retry is null ? TextInputGuard.Purpose.Edit : TextInputGuard.Purpose.EditAtEnd);
+        if (match.Field is null || retry is not null &&
+            (revision != InputRevision || !Writing.ConfirmsCapital(match.Field, delayedCapital)))
         {
             ClearPhrase();
             // Если редактор ответит с опозданием, ещё можно исправить пропуск вместе

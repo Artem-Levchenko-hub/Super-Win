@@ -88,6 +88,8 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     private bool _russian;
     private bool _clipped;
     private string? _afterStop;
+    private (string Word, Task<TextInputGuard.Match> Check)? _connector;
+    internal Task<TextInputGuard.Match>? ConnectorCheck => _connector?.Check;
     internal volatile bool CapitalizeAfterStop;
     private int _corrections;
     public int[]? Field { get; private set; }
@@ -99,12 +101,14 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     public bool PunctuationFailed => _marks.Failed;
     public bool HasContext => Field is not null;
     public bool NeedsRightContext => _unknown is not null && Mode == WritingMode.Extended;
-    public bool NeedsPreview => Mode == WritingMode.Extended && HasContext && _afterStop is null && (_russian || NeedsRightContext);
+    public bool NeedsPreview => Mode == WritingMode.Extended && HasContext && _afterStop is null &&
+        _connector is null && (_russian || NeedsRightContext);
 
     public void Clear()
     {
         _text = _next = "";
         _afterStop = null;
+        _connector = null;
         _unknown = null;
         _forecast = _reverse = 0;
         Field = null;
@@ -126,10 +130,22 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
 
     private static string Title(string text) => text.Length == 0 ? text : char.ToUpperInvariant(text[0]) + text[1..];
 
+    // Не ждём UIA на пробеле после «в» или «и». Ничего не передаём модели
+    // до подтверждения и не продолжаем цепочку из непроверенных слов.
+    internal bool DeferConnector(string word, Task<TextInputGuard.Match>? check)
+    {
+        if (!_russian || !HasContext || _text.Length == 0 || Mode == WritingMode.Off ||
+            _connector != null || check == null ||
+            word is not ("в" or "и" or "а" or "к" or "с" or "у" or "о" or "но" or "на" or "во" or "по" or "за" or "не" or "из" or "до"))
+            return false;
+        _connector = (word, check);
+        return true;
+    }
+
     public void Remember(string text, bool russian, int[]? field, bool restart = false, bool clipped = false)
     {
         var mode = Mode;
-        if (_afterStop is not null) Clear();
+        if (_afterStop is not null || _connector is not null) Clear();
         if (CapitalizeAfterStop && mode != WritingMode.Off && russian && field is not null &&
             text.Length > 1 && text[^1] is '.' or '?' or '!')
         {
@@ -196,8 +212,30 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         Mode != WritingMode.Off && CapitalizeAfterStop && Same(field) && _afterStop is { } tail &&
         letter is >= 'а' and <= 'я' or 'ё' ? (tail, letter, char.ToUpperInvariant(letter)) : null;
 
+    // Если ответ о конце предложения опоздал, пробел даёт ещё одну возможность
+    // заменить только первую букву. В редакторе снова сверим оба слова и конец поля.
+    internal WritingEdit? CapitalOnSpace(string original)
+    {
+        if (!RussianPunctuation.IsWord(original.TrimEnd(',', '.', '!', '?')) ||
+            CapitalAfter(original[0], Field) is not { } stroke) return null;
+        string prefix = stroke.Tail + " ";
+        return new WritingEdit(prefix + original, prefix + stroke.Upper + original[1..]);
+    }
+
+    internal bool ConfirmsCapital(int[]? field, Task<TextInputGuard.Match>? check) =>
+        CapitalizeAfterStop && Mode != WritingMode.Off && _afterStop is not null && Same(field) &&
+        check is { IsCompletedSuccessfully: true } && check.Result.PrefixMatches && Same(check.Result.Field);
+
     public WritingEdit? Plan(string original, bool russian, string? direct, int[]? field, bool places = true)
     {
+        if (_connector is { } link)
+        {
+            _connector = null;
+            if (russian && direct is null && Same(field) && link.Check.IsCompletedSuccessfully && Same(link.Check.Result.Field))
+                Remember(link.Word, true, field);
+            else
+                Clear();
+        }
         var mode = Mode;
         if (mode == WritingMode.Off || direct is not null) return null;
         var bare = original.TrimEnd(',', '.', '!', '?');
@@ -243,7 +281,7 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     // Второй пробел — явный конец фразы. Первый уже находится в поле.
     public WritingEdit? Finish(int[]? field)
     {
-        if (!_russian || Mode == WritingMode.Off || !Same(field) || !_text.Contains(' ') ||
+        if (_connector is not null || !_russian || Mode == WritingMode.Off || !Same(field) || !_text.Contains(' ') ||
             !char.IsLetter(_text[^1])) return null;
         bool full = Mode == WritingMode.Extended;
         var result = RussianPunctuation.Insert(_text, full ? _marks.Read(_text) : [],

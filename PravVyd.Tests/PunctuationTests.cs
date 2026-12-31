@@ -230,6 +230,33 @@ internal static class PunctuationTests
 
         int[] field = [1, 42];
         using var writer = new WritingAssistant(dictionary, WritingMode.Extended);
+        using (var slow = new WritingAssistant(dictionary, WritingMode.Extended))
+        {
+            const string phrase = "Одноклассник теперь учиться в России,";
+            var check = new TaskCompletionSource<TextInputGuard.Match>();
+            slow.Remember(phrase, true, field);
+            expect(slow.DeferConnector("и", check.Task) && !slow.NeedsPreview &&
+                !slow.DeferConnector("в", check.Task) && slow.Finish(field) is null, "one unconfirmed connector, no preview");
+            check.SetResult(new TextInputGuard.Match([1, 42], true));
+            expect(slow.Plan("он", true, null, field)?.After == "Одноклассник теперь учится в России, и он",
+                "late editor confirmation keeps the subject");
+            foreach (var rejectedField in new int[]?[] { null, [1, 99] })
+            {
+                slow.Remember(phrase, true, field, restart: true);
+                slow.DeferConnector("и", Task.FromResult(new TextInputGuard.Match(rejectedField, true)));
+                expect(slow.Plan("он", true, null, field) is null && !slow.HasContext, "never carry an unverified connector");
+            }
+            slow.Remember(phrase, true, field, restart: true);
+            slow.DeferConnector("и", check.Task);
+            expect(slow.Plan("он", true, null, [4, 2]) is null && !slow.HasContext, "switched field drops the previous clause");
+            slow.Remember(phrase, true, field);
+            slow.DeferConnector("и", new TaskCompletionSource<TextInputGuard.Match>().Task);
+            expect(slow.Plan("он", true, null, field) is null && !slow.HasContext, "do not wait for a hung editor");
+            slow.Remember("она учиться", true, field);
+            slow.DeferConnector("в", check.Task);
+            slow.Clear();
+            expect(slow.ConnectorCheck is null && slow.Plan("китае", true, null, field) is null, "reset drops deferred preposition");
+        }
         writer.Remember("Привет, как дела", true, field);
         var firstSentence = writer.Plan("Я", true, null, field);
         expect(firstSentence?.After == "Привет, как дела? Я", "start next sentence");
@@ -286,6 +313,21 @@ internal static class PunctuationTests
             expect(new WritingEdit("живу в россии", "живу в России").CapitalsOnly(7), "letter selection for place name");
             expect(!new WritingEdit("кино. доброе", "кино. Добрые").CapitalsOnly(6), "other letters are not capitalization");
             expect(capitals.Plan("забронировать", true, null, field) is null, "never retype completed word to capitalize");
+            var confirmed = Task.FromResult(new TextInputGuard.Match(field, true));
+            var pending = new TaskCompletionSource<TextInputGuard.Match>();
+            expect(!capitals.ConfirmsCapital(field, pending.Task), "do not wait for pending sentence check");
+            pending.SetResult(new TextInputGuard.Match(field, true));
+            expect(capitals.ConfirmsCapital(field, pending.Task) && capitals.CapitalOnSpace("она") is
+                { Before: "кино. она", After: "кино. Она", Start: 6 } cap && cap.CapitalsOnly(cap.Start),
+                "late sentence check revalidates the whole suffix and selects only the initial");
+            expect(capitals.CapitalOnSpace("я")?.After == "кино. Я", "short delayed capital");
+            expect(!capitals.ConfirmsCapital([1, 8], confirmed), "new active field after delayed answer");
+            expect(!capitals.ConfirmsCapital(field, Task.FromResult(new TextInputGuard.Match([1, 8], true))),
+                "stale delayed sentence field");
+            expect(!capitals.ConfirmsCapital(field, Task.FromResult(new TextInputGuard.Match(field, false))),
+                "ignore changed sentence prefix");
+            foreach (var excluded in new[] { "", "!", "Она", "abc", "один два", "логин@почта" })
+                expect(capitals.CapitalOnSpace(excluded) is null, $"skip invalid initial [{excluded}]");
             expect(capitals.Plan("Пожалуста", true, null, field)?.After == "Пожалуйста", "new sentence spelling");
             expect(capitals.Plan("пожалуста", true, null, field)?.After == "пожалуйста", "spelling in case-limited field");
             expect(capitals.CapitalAfter('о', [1, 8]) is null, "capitalization tied to original field");
@@ -309,6 +351,7 @@ internal static class PunctuationTests
             capitals.Remember("готово.", true, field);
             capitals.CapitalizeAfterStop = false;
             expect(capitals.CapitalAfter('с', field) is null, "capitalization disabled");
+            expect(!capitals.ConfirmsCapital(field, confirmed) && capitals.CapitalOnSpace("снова") is null, "cancel late capital when disabled");
         }
         writer.Remember("он учиться", true, field);
         expect(writer.Finish(field)?.After == "он учится. ", "explicit finish resolves ambiguous soft sign");
