@@ -69,7 +69,7 @@ internal static class NeuralTests
         expect(writer.Plan("сдеалть", true, null, field)?.After == "я хочу сделать", "economy spelling");
         var insert = new WritingEdit("пожалуста", "пожалуйста");
         var complex = new WritingEdit("слова", "фразам");
-        expect(insert.IsSingleInsertion(insert.Start) && !complex.IsSingleInsertion(complex.Start),
+        expect(insert.InsertionsOnly(insert.Start) && !complex.InsertionsOnly(complex.Start),
             "no destructive edits when a field could be full");
         writer.Mode = WritingMode.Off;
         expect(writer.Plan("учится", true, null, field) is null, "off");

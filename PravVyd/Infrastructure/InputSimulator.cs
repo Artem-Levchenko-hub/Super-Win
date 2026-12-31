@@ -40,10 +40,13 @@ public static class InputSimulator
 
     // В полях с маской и браузерах лимит может быть недоступен. Не удаляем хвост,
     // чтобы отказ редактора принять ещё один символ не уничтожал уже набранные буквы.
-    internal static bool TryInsertBeforeSuffix(char insert, int suffix)
+    internal static bool TryInsertions(WritingEdit edit, int offset, bool appendSpace)
     {
-        if (suffix is < 0 or > 64) return false;
-        var inputs = new NativeMethods.INPUT[4 * suffix + 4];
+        var suffix = edit.Before.Length - offset;
+        int added = edit.After.Length - edit.Before.Length;
+        if (suffix is < 0 or > RussianPunctuation.MaxSuffix || !edit.InsertionsOnly(offset))
+            return false;
+        var inputs = new NativeMethods.INPUT[4 * suffix + 2 * added + (appendSpace ? 2 : 0)];
         int pos = 0;
         void Press(ushort vk)
         {
@@ -51,10 +54,23 @@ public static class InputSimulator
             inputs[pos++] = Key(vk, true, ReplacementTag);
         }
         for (int i = 0; i < suffix; i++) Press(NativeMethods.VK_LEFT);
-        inputs[pos++] = UnicodeKey(insert, false);
-        inputs[pos++] = UnicodeKey(insert, true);
-        for (int i = 0; i < suffix; i++) Press(NativeMethods.VK_RIGHT);
-        Press(NativeMethods.VK_SPACE);
+        int original = offset;
+        // По исходным буквам проходим стрелкой. Печатаем только новые знаки.
+        for (int i = offset; i < edit.After.Length; i++)
+        {
+            var ch = edit.After[i];
+            if (original < edit.Before.Length && ch == edit.Before[original])
+            {
+                Press(NativeMethods.VK_RIGHT);
+                original++;
+            }
+            else
+            {
+                inputs[pos++] = UnicodeKey(ch, false);
+                inputs[pos++] = UnicodeKey(ch, true);
+            }
+        }
+        if (appendSpace) Press(NativeMethods.VK_SPACE);
         return NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>())
             >= inputs.Length - 1;
     }

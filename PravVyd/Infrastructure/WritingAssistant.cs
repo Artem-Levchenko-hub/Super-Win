@@ -4,8 +4,29 @@ namespace PravVyd.Infrastructure;
 
 internal readonly record struct WritingEdit(string Before, string After)
 {
-    public bool IsSingleInsertion(int offset) => After.Length == Before.Length + 1 &&
-        Before.AsSpan(offset).SequenceEqual(After.AsSpan(offset + 1));
+    private static readonly char[] Separators = " ,—:;.!?-".ToCharArray();
+
+    // Пропускаем замену пользовательского слова, но допускаем запятые и дефисы рядом с ним.
+    internal bool ChangesPersonal(WordDictionary dictionary)
+    {
+        var oldWords = Before.Split(Separators, StringSplitOptions.RemoveEmptyEntries);
+        var newWords = After.Split(Separators, StringSplitOptions.RemoveEmptyEntries);
+        int start = 0, end = oldWords.Length, tail = newWords.Length;
+        while (start < end && start < tail && oldWords[start] == newWords[start]) start++;
+        while (end > start && tail > start && oldWords[end - 1] == newWords[tail - 1]) { end--; tail--; }
+        for (int i = start; i < end; i++)
+            if (dictionary.IsPersonal(oldWords[i])) return true;
+        return false;
+    }
+
+    public bool InsertionsOnly(int offset)
+    {
+        if ((uint)offset > (uint)Before.Length || After.Length <= Before.Length || After.Length - Before.Length > 8) return false;
+        int i = offset;
+        for (int j = offset; j < After.Length && i < Before.Length; j++)
+            if (Before[i] == After[j]) i++;
+        return i == Before.Length;
+    }
 
     // Не перепечатываем начало фразы, которое используется только для проверки контекста.
     public int Start
@@ -23,19 +44,24 @@ internal readonly record struct WritingEdit(string Before, string After)
 internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode initial) : IDisposable
 {
     private readonly NeuralContext _network = new();
+    private readonly PunctuationContext _marks = new();
     private volatile WritingMode _mode = initial;
     private long _forecast, _reverse;
     private string _text = "", _next = "";
     private string? _unknown;
     private bool _russian;
+    private bool _clipped;
     private int _corrections;
     public int[]? Field { get; private set; }
     public WritingMode Mode { get => _mode; set => _mode = value; }
     public int Corrections => Volatile.Read(ref _corrections);
     public bool Loaded => _network.Loaded;
     public bool Failed => _network.Failed;
+    public bool PunctuationLoaded => _marks.Loaded;
+    public bool PunctuationFailed => _marks.Failed;
     public bool HasContext => Field is not null;
     public bool NeedsRightContext => _unknown is not null && Mode == WritingMode.Extended;
+    public bool NeedsPreview => Mode == WritingMode.Extended && HasContext && (_russian || NeedsRightContext);
 
     public void Clear()
     {
@@ -43,11 +69,13 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         _unknown = null;
         _forecast = _reverse = 0;
         Field = null;
+        _clipped = false;
         _network.Clear();
+        _marks.Clear();
     }
 
-    private static bool Letters(string word, bool russian) => word.Length is > 0 and <= 32 &&
-        word.All(c => russian ? c is >= 'а' and <= 'я' or >= 'А' and <= 'Я' or 'ё' or 'Ё' : char.IsAsciiLetter(c));
+    private static bool Letters(string word, bool russian) => russian ? RussianPunctuation.IsWord(word)
+        : word.Length is > 0 and <= 32 && word.All(char.IsAsciiLetter);
 
     private bool Same(int[]? field) => field is not null && field.AsSpan().SequenceEqual(Field);
 
@@ -59,11 +87,11 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
 
     private static string Title(string text) => text.Length == 0 ? text : char.ToUpperInvariant(text[0]) + text[1..];
 
-    public void Remember(string text, bool russian, int[]? field, bool restart = false)
+    public void Remember(string text, bool russian, int[]? field, bool restart = false, bool clipped = false)
     {
         var mode = Mode;
         if (mode == WritingMode.Off || field is null || text.Length == 0 ||
-            text.Split(' ').Any(w => !Letters(w.EndsWith(',') ? w[..^1] : w, russian)))
+            text.Split(' ').Any(w => w != "—" && !Letters(w.EndsWith(',') || w.EndsWith(':') ? w[..^1] : w, russian)))
         {
             Clear();
             return;
@@ -71,10 +99,15 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         if (restart || !Same(field) || _russian != russian) Clear();
         Field = field;
         _russian = russian;
+        _clipped |= clipped;
         _text = _text.Length == 0 ? text : _text + " " + text;
-        var maxWords = mode == WritingMode.Extended ? 13 : 5;
-        while ((_text.Length > 112 || _text.Count(c => c == ' ') >= maxWords) && _text.IndexOf(' ') is >= 0 and var space)
+        var maxWords = mode == WritingMode.Extended ? 31 : 9;
+        var maxChars = mode == WritingMode.Extended ? 224 : 96;
+        while ((_text.Length > maxChars || _text.Count(c => c == ' ') >= maxWords) && _text.IndexOf(' ') is >= 0 and var space)
+        {
             _text = _text[(space + 1)..];
+            _clipped = true;
+        }
 
         _unknown = null;
         _forecast = _reverse = 0;
@@ -83,6 +116,7 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         {
             var last = _text[(_text.LastIndexOf(' ') + 1)..];
             if (CanCheck(last, russian)) _unknown = last;
+            if (russian) _marks.Remember(_text);
         }
 
         // Прогноз для следующего слова готовится, пока человек его набирает.
@@ -94,8 +128,11 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     // Уже допустимое «руку» не превращаем в here при переходе на английский.
     public void Preview(string? input, bool russian, int[]? field)
     {
-        if (!NeedsRightContext || !Same(field) || russian != _russian || input is not { Length: >= 2 and <= 22 }
+        if (!NeedsPreview || !Same(field) || russian != _russian || input is not { Length: >= 1 and <= 22 }
+            || input.Length == 1 && input != "Я"
             || !Letters(input, russian) || !Known(input, russian)) return;
+        if (russian) _marks.Preview(_text, input);
+        if (!NeedsRightContext) return;
         _next = input;
         var left = _text[..^_unknown!.Length].TrimEnd();
         _reverse = _network.Submit(Title(left), input, russian, Mode);
@@ -111,17 +148,21 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         var prefix = same ? _text + " " : "";
         var before = prefix + original;
 
-        if (russian && RussianWritingRules.Correct(before, mode == WritingMode.Extended) is { } corrected
+        var scores = same && russian && mode == WritingMode.Extended ? _marks.Read(prefix + bare) : [];
+        if (same && russian && mode == WritingMode.Extended &&
+            RussianPunctuation.BeforeNewSentence(_text, bare, scores, _clipped) is char mark)
+            return new WritingEdit(before, _text + mark + " " + original);
+        if (russian && RussianWritingRules.Correct(before, mode == WritingMode.Extended, scores, same && _clipped) is { } corrected
             && corrected != before)
         {
-            // Защищаем только изменяемые слова. Личные слова могут остаться рядом с запятой.
-            var oldWords = before.Replace(",", "").Split(' ');
-            var newWords = corrected.Replace(",", "").Split(' ');
-            int start = 0, end = oldWords.Length, tail = newWords.Length;
-            while (start < end && start < tail && oldWords[start] == newWords[start]) start++;
-            while (end > start && tail > start && oldWords[end - 1] == newWords[tail - 1]) { end--; tail--; }
-            if (!oldWords[start..end].Any(w => dictionary.IsPersonal(w.TrimEnd('.', '!', '?'))))
-                return new WritingEdit(before, corrected);
+            var proposal = new WritingEdit(before, corrected);
+            if (!proposal.ChangesPersonal(dictionary) &&
+                (corrected.Length <= before.Length || proposal.InsertionsOnly(proposal.Start)))
+                return proposal;
+            // Если изменение самого слова не подходит, не теряем контекст и знаки вокруг него.
+            if (RussianPunctuation.Insert(before, scores, mode == WritingMode.Extended, clipped: same && _clipped) is { } marks)
+                return new WritingEdit(before, marks);
+            return null;
         }
 
         if (!same) return null;
@@ -137,6 +178,27 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         if (candidate is null || !Known(candidate, russian)) return null;
         return new WritingEdit(before, prefix + candidate + original[bare.Length..]);
     }
+
+    // Второй пробел — явный конец фразы. Первый уже находится в поле.
+    public WritingEdit? Finish(int[]? field)
+    {
+        if (!_russian || Mode == WritingMode.Off || !Same(field) || !_text.Contains(' ') ||
+            !char.IsLetter(_text[^1])) return null;
+        bool full = Mode == WritingMode.Extended;
+        var result = RussianPunctuation.Insert(_text, full ? _marks.Read(_text) : [],
+            full, finish: true, clipped: _clipped);
+        if (result is null) return null;
+        // У «он учиться пришёл» продолжение возможно вплоть до явного конца фразы.
+        // В «он учиться␠␠» меняем только «ься␠» на «ся.␠» той же длины.
+        if (result.Length == _text.Length + 1 && _text.EndsWith("ться", StringComparison.OrdinalIgnoreCase) &&
+            !dictionary.IsPersonal(_text[(_text.LastIndexOf(' ') + 1)..]) &&
+            RussianWritingRules.Correct(result, full, clipped: _clipped) is { } corrected &&
+            corrected == result.Remove(result.Length - 4, 1))
+            result = corrected;
+        return new WritingEdit(_text + " ", result + " ");
+    }
+
+    public bool Clipped => _clipped;
 
     internal static string? Choose(string word, TinyBert.Choice[] scores, WritingMode mode)
     {
@@ -166,11 +228,25 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
             (i + 1 < a.Length && a[i] == b[i + 1] && a[i + 1] == b[i] && a[(i + 2)..].SequenceEqual(b[(i + 2)..])));
     }
 
-    public void Applied(string result, bool russian, int[] field)
+    public void Applied(string result, bool russian, int[] field, bool clipped = false, bool finish = false)
     {
         Interlocked.Increment(ref _corrections);
-        Remember(result, russian, field, restart: true);
+        if (finish) Clear();
+        else
+        {
+            int boundary = result.LastIndexOfAny(['.', '!', '?']);
+            if (boundary >= 0 && boundary + 2 < result.Length && result[boundary + 1] == ' ')
+            {
+                result = result[(boundary + 2)..];
+                clipped = false;
+            }
+            Remember(result, russian, field, restart: true, clipped: clipped);
+        }
     }
 
-    public void Dispose() => _network.Dispose();
+    public void Dispose()
+    {
+        _network.Dispose();
+        _marks.Dispose();
+    }
 }

@@ -27,6 +27,7 @@ public sealed class AppSettings
     public bool AutoLayoutFix { get; set; } = true;
     public bool LearnLayoutWords { get; set; }
     public WritingMode Writing { get; set; } = WritingMode.Economy;
+    public bool FinishOnDoubleSpace { get; set; } = true;
 }
 
 public enum WritingMode { Off, Economy, Extended }

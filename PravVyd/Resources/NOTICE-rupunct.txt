@@ -1,0 +1,28 @@
+RUPunct_small (Russian Punctuation Research)
+https://huggingface.co/RUPunct/RUPunct_small/tree/97aa9196b313e931424a5401fa42bc69dd15acd9
+The upstream model card specifies the MIT license.
+Data-only safetensors conversion by SFconvertbot, revision e5ddbdc7a772a93792e907885ef2351fbce8550d.
+Adaptation: filtered Russian lowercase WordPiece vocabulary, int8 per-row
+weights, 64 positions, punctuation probabilities grouped across case labels.
+Reproduction: tools/pack_rubert.py --punctuation
+
+MIT License
+Copyright (c) RUPunct authors and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -1,9 +1,9 @@
-"""Pack only the CPU masked-word model. No remote code, pickle, downloads or training data."""
+"""Pack CPU masked-word or punctuation models. No pickle, downloads or training data."""
 from hashlib import sha256
 from pathlib import Path
 import json
+import re
 import struct
-import sys
 
 import numpy as np
 
@@ -15,11 +15,21 @@ def source(folder, name, expected):
     return raw
 
 
-def pack(folder, target):
-    raw = source(folder, "model.safetensors",
-                 "69a21c123d486ce14f4d466a4a8966cd96c40d05e1fd961acd3e1373d1637e6a")
-    vocab = source(folder, "vocab.txt",
-                   "f23c30b6a1f1b21926ef659a07c1bfaddd2fce80fbfd388226c5c10a0b8d80be")
+def pack(folder, target, punctuation=False):
+    if punctuation:
+        # RUPunct/RUPunct_small, only safetensors data from e5ddbdc7a772a93792e907885ef2351fbce8550d.
+        raw = source(folder, "model.safetensors",
+                     "de86d4d515b0ed9e14bef7fbf6e1dc13bb76ef2e3a779933c8b70ddfe1393e74")
+        vocab = source(folder, "vocab.txt",
+                       "f056a69b097422652053bf87565c35543e5d81540ca4b7dddd28de4157a969e0")
+        words = vocab.decode().splitlines()
+        keep = [i for i, w in enumerate(words) if i < 5 or re.fullmatch(r"(?:##)?[а-яё]+", w)]
+        vocab = "".join(words[i] + "\n" for i in keep).encode()
+    else:
+        raw = source(folder, "model.safetensors",
+                     "69a21c123d486ce14f4d466a4a8966cd96c40d05e1fd961acd3e1373d1637e6a")
+        vocab = source(folder, "vocab.txt",
+                       "f23c30b6a1f1b21926ef659a07c1bfaddd2fce80fbfd388226c5c10a0b8d80be")
     start = 8 + int.from_bytes(raw[:8], "little")
     tensors = json.loads(raw[8:start])
 
@@ -32,6 +42,8 @@ def pack(folder, target):
 
     def matrix(name):
         weights = tensor(name)
+        if punctuation and name == "bert.embeddings.word_embeddings.weight":
+            weights = weights[keep]
         scales = np.maximum(np.max(np.abs(weights), axis=1), 1e-12) / np.float32(127)
         quantized = np.rint(weights / scales[:, None]).clip(-127, 127).astype("i1")
         out.write(scales.astype("<f4").tobytes())
@@ -45,12 +57,13 @@ def pack(folder, target):
         out.write(tensor(name + ".bias").tobytes())
 
     with target.open("wb") as out:
-        out.write(b"PVB1")
+        out.write(b"PVP1" if punctuation else b"PVB1")
         out.write(struct.pack("<i", len(vocab)))
         out.write(vocab)
         matrix("bert.embeddings.word_embeddings.weight")
-        out.write(tensor("cls.predictions.bias").tobytes())
-        position = tensor("bert.embeddings.position_embeddings.weight")[:48]
+        if not punctuation:
+            out.write(tensor("cls.predictions.bias").tobytes())
+        position = tensor("bert.embeddings.position_embeddings.weight")[:64 if punctuation else 48]
         token_type = tensor("bert.embeddings.token_type_embeddings.weight")[0]
         out.write((position + token_type).astype("<f4").tobytes())
         layer("bert.embeddings.LayerNorm")
@@ -59,10 +72,19 @@ def pack(folder, target):
                          "attention.output.dense", "attention.output.LayerNorm",
                          "intermediate.dense", "output.dense", "output.LayerNorm"):
                 layer(f"bert.encoder.layer.{i}.{part}")
-        layer("cls.predictions.transform.dense")
-        layer("cls.predictions.transform.LayerNorm")
+        if punctuation:
+            layer("classifier")
+        else:
+            layer("cls.predictions.transform.dense")
+            layer("cls.predictions.transform.LayerNorm")
     print(target.name, target.stat().st_size, sha256(target.read_bytes()).hexdigest())
 
 
 if __name__ == "__main__":
-    pack(Path(sys.argv[1]), Path(__file__).resolve().parents[1] / "PravVyd/Resources/ru-en.pvb")
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--punctuation", action="store_true")
+    args = parser.parse_args()
+    filename = "ru-punct.pvb" if args.punctuation else "ru-en.pvb"
+    pack(args.folder, Path(__file__).resolve().parents[1] / "PravVyd/Resources" / filename, args.punctuation)

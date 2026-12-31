@@ -35,6 +35,9 @@ public static class LayoutConverter
 
         if (shift && vk is >= '0' and <= '9')
             return (")!@#$%^&*("[vk - '0'], ")!\"№;%:?*("[vk - '0']);
+        // Дефис нужен для контекста «почему кто-то молчит». Составное слово
+        // по-прежнему не подходит для смены раскладки или обучения.
+        if (!shift && vk == 0xBD) return ('-', '-');
 
         var key = vk switch
         {

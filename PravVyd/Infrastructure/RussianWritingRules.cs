@@ -2,7 +2,7 @@ namespace PravVyd.Infrastructure;
 
 internal static class RussianWritingRules
 {
-    private const int MaxWords = 14;
+    private const int MaxWords = 32;
     private const int MaxLength = 512;
 
     private readonly record struct Word(int Start, int End, int EndWithMarks)
@@ -16,7 +16,8 @@ internal static class RussianWritingRules
         public string Apply(string text) => string.Concat(text.AsSpan(0, Start), Replacement, text.AsSpan(End));
     }
 
-    public static string? Correct(string text, bool extended)
+    public static string? Correct(string text, bool extended, ReadOnlySpan<MarkScores> scores = default,
+        bool clipped = false)
     {
         if (text.Length is 0 or > MaxLength)
             return null;
@@ -25,7 +26,9 @@ internal static class RussianWritingRules
         Span<char> lower = stackalloc char[text.Length];
         text.AsSpan().ToLowerInvariant(lower);
         Span<Word> buffer = stackalloc Word[MaxWords];
-        var count = ReadWords(lower, buffer);
+        var start = Math.Max(text.LastIndexOf('—'), text.LastIndexOf(':'));
+        if (start >= 0 && (start + 2 >= text.Length || text[start + 1] != ' ')) return null;
+        var count = ReadWords(lower, buffer, start < 0 ? 0 : start + 2);
         if (count == 0)
             return null;
 
@@ -39,22 +42,31 @@ internal static class RussianWritingRules
         var comma = FindComma(text, lower, words, extended);
 
         if (replacement is not null)
-            text = new Edit(last.Start, last.End, replacement).Apply(text);
-        if (comma >= 0)
-            return text.Insert(comma, ",");
-        return replacement is null ? null : text;
+        {
+            var changed = new Edit(last.Start, last.End, replacement).Apply(text);
+            if (comma >= 0 && changed.Length < text.Length) changed = changed.Insert(comma, ",");
+            return changed;
+        }
+        return RussianGrammar.Correct(text, extended) ??
+            RussianPunctuation.Insert(text, scores, extended, clipped: clipped, rule: comma);
     }
 
-    private static int ReadWords(ReadOnlySpan<char> text, Span<Word> words)
+    private static int ReadWords(ReadOnlySpan<char> text, Span<Word> words, int endWithMarks)
     {
         var count = 0;
-        var endWithMarks = 0;
         while (endWithMarks < text.Length)
         {
             var start = endWithMarks;
             var end = start;
             while (end < text.Length && text[end] is (>= 'а' and <= 'я') or 'ё')
                 end++;
+            if (end > start && end < text.Length && text[end] == '-')
+            {
+                var hyphen = end++;
+                while (end < text.Length && text[end] is (>= 'а' and <= 'я') or 'ё')
+                    end++;
+                if (end == hyphen + 1) return 0;
+            }
             if (end == start || count == words.Length)
                 return 0;
 
@@ -120,6 +132,27 @@ internal static class RussianWritingRules
             "вообше" => "вообще",
             "врядли" or "врятли" => "вряд ли",
             "впринципе" => "в принципе",
+            "вобщем" => "в общем",
+            "вобщемто" => "в общем-то",
+            "почемуто" => "почему-то",
+            "почемунибудь" => "почему-нибудь",
+            "чтото" => "что-то",
+            "чтонибудь" => "что-нибудь",
+            "ктонибудь" => "кто-нибудь",
+            "какнибудь" => "как-нибудь",
+            "какойнибудь" => "какой-нибудь",
+            "когданибудь" => "когда-нибудь",
+            "гденибудь" => "где-нибудь",
+            "всётаки" => "всё-таки",
+            "всетаки" => "все-таки",
+            "изза" => "из-за",
+            "навероне" or "навреное" => "наверное",
+            "помоему" => "по-моему",
+            "немогу" => "не могу",
+            "ненадо" => "не надо",
+            "неполучается" => "не получается",
+            "неполучится" => "не получится",
+            "неполучиться" => "не получиться",
             "всмысле" => "в смысле",
             "незнаю" => "не знаю",
             "незнаешь" => "не знаешь",
@@ -176,6 +209,19 @@ internal static class RussianWritingRules
             return null;
 
         var previous = words.Length > 1 && words[^2].IsPlain ? words[^2].Read(lower) : default;
+        if (word is "получиться" && words.Length >= 3)
+        {
+            int who = words.Length - (previous is "не" or "всё" or "все" or "точно" or "тоже" ? 3 : 2);
+            // «У нас получится», но «может у нас получиться», «должно получиться».
+            if (who >= 1 && words[who - 1].IsPlain && words[who - 1].Read(lower) is "у" &&
+                words[who].IsPlain && words[who].Read(lower) is "нас" or "вас" or "меня" or "тебя" or "них" or "него" or "нее" or "неё" &&
+                (who == 1 || !words[who - 2].IsPlain || words[who - 2].Read(lower) is "что" or "думаешь" or "думаете"
+                    or "надеюсь" or "думаю" or "если" or "а" or "когда" or "теперь" or "точно" or "но" or "и"))
+                return "получится";
+        }
+        if (word is "нравиться" && previous is "мне" or "тебе" or "нам" or "вам" or "им" &&
+            (words.Length == 2 || words[^3].Read(lower) is "это" or "что" or "очень" or "но" or "а" or "почему" or "и"))
+            return "нравится";
         if (NeedsInfinitive(previous) || previous is "может" && words.Length > 2 &&
             words[^3].IsPlain && words[^3].Read(lower) is "он" or "она" or "оно" or "это")
         {
@@ -185,7 +231,8 @@ internal static class RussianWritingRules
                     or "торопится" or "веселится" or "гордится" or "мирится" or "встретится" or "согласится"
                     or "появится" or "изменится" or "справится" or "договорится" or "получится" or "вернутся"
                     or "проснутся" or "улыбнутся" or "улыбатся" or "заниматся" or "пытатся" or "старатся"
-                    or "встречатся" or "кататся" or "остановится" => string.Concat(word[..^2], "ься"),
+                    or "встречатся" or "кататся" or "остановится" or "разобратся" or "проверятся"
+                    or "научится" or "добавится" or "открытся" => string.Concat(word[..^2], "ься"),
                 "боится" or "боиться" => "бояться",
                 "старается" or "стараеться" => "стараться",
                 "занимается" or "занимаеться" => "заниматься",
@@ -217,11 +264,22 @@ internal static class RussianWritingRules
     private static bool NeedsInfinitive(ReadOnlySpan<char> previous) => previous is
         "хочу" or "хочешь" or "хочет" or "хотим" or "хотите" or "хотят" or "хочется" or "хотел" or "хотела"
         or "могу" or "можешь" or "можем" or "можете" or "могут" or "нужно" or "можно" or "нельзя" or "надо"
-        or "должен" or "должна" or "должны" or "придётся" or "придется" or "пора"
+        or "должен" or "должна" or "должны" or "должно" or "придётся" or "придется" or "пора"
         or "буду" or "будешь" or "будет" or "будем" or "будете" or "будут" or "собираюсь" or "планирую";
 
     private static Edit FindPairEdit(string text, ReadOnlySpan<char> lower, ReadOnlySpan<Word> words)
     {
+        if (words.Length >= 2 && words[^2].IsPlain)
+        {
+            var a = words[^2].Read(lower);
+            var b = words[^1].Read(lower);
+            if (b is "нибудь" && a is "какой" or "какая" or "какое" or "какую" or "какие" or "каком" or "каких"
+                or "какого" or "какому" or "каким" or "какими" or "как" or "кто" or "что" or "где" or "когда"
+                or "кому" or "куда" or "зачем" or "откуда" or "кого" or "чего" or "чем" or "чём" or "сколько"
+                or "почему" or "чей" or "чья" or "чьё" or "чьи" or "кем" or "чему" or "ком" ||
+                a is "из" && b is "за" or "под" || a is "всё" or "все" && b is "таки")
+                return new Edit(words[^2].End, words[^1].Start, "-");
+        }
         if (words.Length < 3)
             return default;
 
@@ -230,6 +288,12 @@ internal static class RussianWritingRules
         var left = words[^3];
         var word = last.Read(lower);
         var prev = previous.Read(lower);
+        if (left.IsPlain && previous.IsPlain && prev is "то" &&
+            (left.Read(lower) is "как" && word is "раз" or "сейчас" or "странно" or "плохо" or "недавно" or "давно" ||
+             left.Read(lower) is "что" && word is "пошло" or "случилось" or "произошло" or "сломалось" or "изменилось" ||
+             left.Read(lower) is "кто" && word is "сказал" or "сделал" or "прислал" or "написал" or "звонил" ||
+             left.Read(lower) is "почему" or "зачем" or "откуда" && word is "я" or "ты" or "он" or "она" or "мы" or "они" or "это"))
+            return new Edit(left.End, previous.Start, "-");
         if (previous.IsPlain && prev is "и" && left.IsPlain &&
             left.Read(lower) is "одно" && word is "тоже")
             return new Edit(last.Start, last.End, MatchCase(last.Read(text), "то же"));

@@ -2,11 +2,12 @@ using PravVyd.Settings;
 
 namespace PravVyd.Infrastructure;
 
-/// <summary>Один фоновый исполнитель. Заменяет ожидающий запрос более свежим. Никогда не вводит текст.</summary>
-internal sealed class NeuralContext : IDisposable
+/// <summary>Фоновый исполнитель с одной заменяемой заявкой. Никогда не вводит текст.</summary>
+internal sealed class LatestAnalysis<TInput, TOutput> : IDisposable where TOutput : class
 {
-    private sealed record Request(long Id, string Before, string After, bool Russian, int Limit);
-    private sealed record Result(long Id, TinyBert.Choice[] Scores);
+    private sealed record Request(long Id, TInput Data);
+    private sealed record Result(long Id, TOutput Scores);
+    private readonly Func<TInput, TOutput> _predict;
     private readonly object _gate = new();
     private Request? _pending;
     private Result? _ready;
@@ -16,25 +17,26 @@ internal sealed class NeuralContext : IDisposable
     public bool Loaded => _loaded;
     public bool Failed => _failed;
 
-    public NeuralContext()
+    public LatestAnalysis(string name, Func<TInput, TOutput> predict)
     {
-        new Thread(Run) { IsBackground = true, Name = "PravVyd.Context",
+        _predict = predict;
+        new Thread(Run) { IsBackground = true, Name = name,
             Priority = ThreadPriority.BelowNormal }.Start();
     }
 
-    public long Submit(string before, string after, bool russian, WritingMode mode)
+    public long Submit(TInput input)
     {
         lock (_gate)
         {
-            if (_stopped || _failed || mode == WritingMode.Off) return 0;
-            var request = new Request(++_id, before, after, russian, mode == WritingMode.Extended ? 40 : 14);
+            if (_stopped || _failed) return 0;
+            var request = new Request(++_id, input);
             _pending = request;
             Monitor.Pulse(_gate);
             return request.Id;
         }
     }
 
-    public TinyBert.Choice[]? TryRead(long id)
+    public TOutput? TryRead(long id)
     {
         var found = Volatile.Read(ref _ready);
         return found is not null && found.Id == id ? found.Scores : null;
@@ -52,7 +54,6 @@ internal sealed class NeuralContext : IDisposable
 
     private void Run()
     {
-        TinyBert? model = null;
         try
         {
             while (true)
@@ -65,9 +66,8 @@ internal sealed class NeuralContext : IDisposable
                     request = _pending!;
                     _pending = null;
                 }
-                model ??= new TinyBert();
+                var scores = _predict(request.Data);
                 _loaded = true;
-                var scores = model.Predict(request.Before, request.After, request.Russian, request.Limit);
                 lock (_gate)
                     if (!_stopped && request.Id == _id)
                         Volatile.Write(ref _ready, new Result(request.Id, scores));
@@ -92,4 +92,25 @@ internal sealed class NeuralContext : IDisposable
             Monitor.Pulse(_gate);
         }
     }
+}
+
+internal sealed class NeuralContext : IDisposable
+{
+    private sealed record Words(string Before, string After, bool Russian, int Limit);
+    private readonly LatestAnalysis<Words, TinyBert.Choice[]> _worker;
+
+    public NeuralContext()
+    {
+        TinyBert? model = null;
+        _worker = new("PravVyd.Context", w =>
+            (model ??= new TinyBert()).Predict(w.Before, w.After, w.Russian, w.Limit));
+    }
+
+    public bool Loaded => _worker.Loaded;
+    public bool Failed => _worker.Failed;
+    public long Submit(string before, string after, bool russian, WritingMode mode) =>
+        mode == WritingMode.Off ? 0 : _worker.Submit(new Words(before, after, russian, mode == WritingMode.Extended ? 40 : 14));
+    public TinyBert.Choice[]? TryRead(long id) => _worker.TryRead(id);
+    public void Clear() => _worker.Clear();
+    public void Dispose() => _worker.Dispose();
 }

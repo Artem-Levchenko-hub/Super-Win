@@ -237,7 +237,7 @@ internal static class NativeMethods
     private static extern IntPtr QueryEdit(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam,
         uint flags, uint timeout, out UIntPtr result);
 
-    public static bool CanApplyWriting(IntPtr hwnd, int growth)
+    public static bool CanApplyWriting(IntPtr hwnd, int growth, bool appendSpace)
     {
         const uint getLimit = 0x00D5, getLength = 0x000E;
         const uint flags = SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT;
@@ -252,7 +252,7 @@ internal static class NativeMethods
             limit.ToUInt64() != 32767)
             return false;
         return growth <= 0 || QueryEdit(hwnd, getLength, 0, 0, flags, 15, out var length) != IntPtr.Zero &&
-            length.ToUInt64() + (uint)growth + 1 <= limit.ToUInt64();
+            length.ToUInt64() + (uint)growth + (appendSpace ? 1UL : 0UL) <= limit.ToUInt64();
     }
 
     // Запрашиваем только границы выделения. Не читаем текст поля и не ждём зависший редактор.

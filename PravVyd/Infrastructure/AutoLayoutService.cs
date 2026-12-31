@@ -28,11 +28,22 @@ public sealed class AutoLayoutService : IDisposable
     private uint? _afterReplacement;
     private uint? _continuation;
     private int? _learningSession;
+    private long _lastSpace;
+    private bool _spaceReleased;
+    internal volatile bool FinishOnDoubleSpace;
 
     public bool IsAvailable => _hook != IntPtr.Zero;
     internal Dispatcher HookDispatcher => _dispatcher;
     internal LearnedWords? Learning { get; }
     internal WritingAssistant Writing { get; }
+    internal WordDictionary Dictionary => _dictionary;
+    private IntPtr _reviewWindow;
+
+    internal void SetReviewWindow(IntPtr handle)
+    {
+        Volatile.Write(ref _reviewWindow, handle);
+        Invalidate();
+    }
     internal int InputRevision => Volatile.Read(ref _inputRevision);
 
     public bool Enabled
@@ -50,6 +61,7 @@ public sealed class AutoLayoutService : IDisposable
         Enabled = settings.AutoLayoutFix;
         _dictionary = dict;
         _word = new AutoLayoutWord(dict);
+        FinishOnDoubleSpace = settings.FinishOnDoubleSpace;
         Writing = new WritingAssistant(dict, settings.Writing);
         Learning = dict.Learning;
         _proc = HookCallback;
@@ -88,11 +100,16 @@ public sealed class AutoLayoutService : IDisposable
 
     private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
     {
-        if (nCode >= 0 && (int)wParam is NativeMethods.WM_KEYDOWN or NativeMethods.WM_SYSKEYDOWN)
+        if (nCode >= 0 && (int)wParam is NativeMethods.WM_KEYDOWN or NativeMethods.WM_SYSKEYDOWN or NativeMethods.WM_KEYUP)
         {
             try
             {
                 var injected = (Marshal.ReadInt32(lParam, 8) & NativeMethods.LLKHF_INJECTED) != 0;
+                if ((int)wParam == NativeMethods.WM_KEYUP)
+                {
+                    if (!injected && Marshal.ReadInt32(lParam) == NativeMethods.VK_SPACE) _spaceReleased = true;
+                    return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
+                }
                 // Отменяем ожидающую ручную вставку при новом вводе, в том числе при снятии выделения.
                 if (!injected)
                     Interlocked.Increment(ref _inputRevision);
@@ -126,6 +143,7 @@ public sealed class AutoLayoutService : IDisposable
     {
         _word.Reset();
         ClearPhrase();
+        _lastSpace = 0;
         _afterReplacement = null;
         _start = null;
         _learningSession = null;
@@ -133,6 +151,11 @@ public sealed class AutoLayoutService : IDisposable
 
     private bool OnKeyDown(int vk, bool shift, bool caps)
     {
+        if (vk != NativeMethods.VK_SPACE)
+        {
+            _lastSpace = 0;
+            _spaceReleased = false;
+        }
         if (vk is NativeMethods.VK_SHIFT or NativeMethods.VK_LSHIFT or NativeMethods.VK_RSHIFT
             or NativeMethods.VK_CAPITAL)
             return false;
@@ -153,7 +176,7 @@ public sealed class AutoLayoutService : IDisposable
             Reset();
             _target = target;
         }
-        if (target == default)
+        if (target == default || target.Window == Volatile.Read(ref _reviewWindow))
             return false;
 
         var pending = _afterReplacement;
@@ -182,7 +205,7 @@ public sealed class AutoLayoutService : IDisposable
                 _guard.Prepare();
             }
             _word.Append(vk, shift, caps);
-            if (Writing.NeedsRightContext)
+            if (Writing.NeedsPreview)
             {
                 var russian = Language(target.Layout) == Russian;
                 Writing.Preview(_word.Original(russian), russian, _guard.ReadyField);
@@ -206,6 +229,18 @@ public sealed class AutoLayoutService : IDisposable
     private bool TryCorrect(InputTarget target)
     {
         var russian = Language(target.Layout) == Russian;
+        if (_word.IsEmpty)
+        {
+            var elapsed = _lastSpace > 0 ? Environment.TickCount64 - _lastSpace : -1;
+            _lastSpace = 0;
+            if (FinishOnDoubleSpace && russian && _spaceReleased && elapsed is >= 0 and <= 750 &&
+                Writing.Finish(_guard.ReadyField) is { } finish)
+                return TryFinish(target, finish);
+            ClearPhrase();
+            return false;
+        }
+        _lastSpace = Environment.TickCount64;
+        _spaceReleased = false;
         var direct = _word.Suggest(russian);
         var original = _word.Original(russian);
         _word.Reset();
@@ -316,26 +351,42 @@ public sealed class AutoLayoutService : IDisposable
         return true;
     }
 
-    private bool ApplyWriting(InputTarget target, WritingEdit edit, int[] field, int typed, bool russian)
+    private bool TryFinish(InputTarget target, WritingEdit edit)
+    {
+        // Завершаем только ту же фразу в том же поле, включая уже введённый первый пробел.
+        var match = _guard.Verify(" ", true, edit.Before[..^1], Writing.Field, out _);
+        if (match.Field is null || !match.PrefixMatches || !match.Field.AsSpan().SequenceEqual(Writing.Field) ||
+            target.IsEdit && (!NativeMethods.TryGetSelection(target.Focus, out var start, out var end) ||
+                start != end || start != _continuation))
+        {
+            ClearPhrase();
+            return false;
+        }
+        return ApplyWriting(target, edit, match.Field, 0, russian: true, finish: true);
+    }
+
+    private bool ApplyWriting(InputTarget target, WritingEdit edit, int[] field, int typed, bool russian, bool finish = false)
     {
         int offset = edit.Start;
         int growth = edit.After.Length - edit.Before.Length;
+        bool insert = edit.InsertionsOnly(offset);
+        bool clipped = Writing.Clipped;
         ClearPhrase();
-        if (growth > 0 && !edit.IsSingleInsertion(offset) ||
-            target.IsEdit && !NativeMethods.CanApplyWriting(target.Focus, growth) ||
+        if (growth > 0 && !insert || finish && (!FinishOnDoubleSpace || growth < 0) ||
+            target.IsEdit && !NativeMethods.CanApplyWriting(target.Focus, growth, !finish) ||
             !Enabled || Writing.Mode == WritingMode.Off || target != InputTarget.Current(Volatile.Read(ref _revision)))
             return false;
 
         int suffix = edit.Before.Length - offset;
-        bool sent = growth > 0
-            ? InputSimulator.TryInsertBeforeSuffix(edit.After[offset], suffix)
-            : InputSimulator.TryReplaceWord(edit.After[offset..], suffix);
+        bool sent = insert
+            ? InputSimulator.TryInsertions(edit, offset, appendSpace: !finish)
+            : InputSimulator.TryReplaceWord(finish ? edit.After[offset..^1] : edit.After[offset..], suffix);
         if (!sent)
             return false;
 
-        _afterReplacement = target.IsEdit ? (uint)((long)_start!.Value + typed + growth + 1) : null;
+        _afterReplacement = target.IsEdit && !finish ? (uint)((long)_start!.Value + typed + growth + 1) : null;
         _continuation = _afterReplacement;
-        Writing.Applied(edit.After, russian, field);
+        Writing.Applied(edit.After, russian, field, clipped, finish);
         if (Writing.HasContext) _expiry.Start();
         return true;
     }
@@ -395,6 +446,10 @@ public sealed class AutoLayoutService : IDisposable
     {
         Enabled = false;
         Writing.Dispose();
-        _dispatcher.BeginInvokeShutdown(DispatcherPriority.Send);
+        if (!_dispatcher.HasShutdownStarted)
+            _dispatcher.BeginInvokeShutdown(DispatcherPriority.Send);
+        // Диспетчер владеет скрытым окном WPF. Даём ему снять хук и закрыть окно
+        // до общей очистки WPF при выходе. Зависший редактор не удержит приложение.
+        if (!_dispatcher.CheckAccess()) _dispatcher.Thread.Join(500);
     }
 }

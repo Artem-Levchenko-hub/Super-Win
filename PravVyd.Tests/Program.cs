@@ -363,6 +363,9 @@ finally
 }
 
 WritingRulesTests.Run(Expect);
+GrammarTests.Run(Expect);
+PunctuationTests.Run(standard, Expect);
+TextReviewTests.Run(standard, Expect);
 NeuralTests.Run(standard, Expect);
 Console.WriteLine($"AutoLayout: {passed}/{passed + failed}");
 return failed == 0 ? 0 : 1;

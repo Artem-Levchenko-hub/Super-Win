@@ -90,7 +90,10 @@ internal sealed class TextInputGuard
             var length = prefix.Length + original.Length;
             var moved = caret.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -length);
             var text = caret.GetText(length + 1);
-            if (text.Length != -moved || !text.EndsWith(original, StringComparison.Ordinal) ||
+            // Chromium в contenteditable показывает только что набранный пробел как U+00A0.
+            // Исключение только для этого одного символа при завершении проверенной фразы.
+            bool trailingBlank = original == " " && prefix.Length > 0 && text.EndsWith('\u00a0');
+            if (text.Length != -moved || !trailingBlank && !text.EndsWith(original, StringComparison.Ordinal) ||
                 AutomationElement.FocusedElement is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
                 return default;
             return new Match(id, text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal));

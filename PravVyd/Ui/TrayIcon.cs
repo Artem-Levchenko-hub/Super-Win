@@ -76,10 +76,12 @@ public sealed class TrayIcon : IDisposable
     {
         var menu = new ToolStripMenuItem("Помощь при наборе");
         var writer = _autoLayout.Writing;
+        menu.DropDownItems.Add("Проверить текст…", null, (_, _) => OpenReview());
+        menu.DropDownItems.Add(new ToolStripSeparator());
         var modes = new[]
         {
             (WritingMode.Economy, "Экономный · короткие фразы"),
-            (WritingMode.Extended, "Расширенный · длинные фразы и грамматика"),
+            (WritingMode.Extended, "Расширенный · пунктуация по смыслу фразы"),
             (WritingMode.Off, "Только раскладка")
         };
         foreach (var (mode, label) in modes)
@@ -99,15 +101,32 @@ public sealed class TrayIcon : IDisposable
             menu.DropDownItems.Add(item);
         }
         menu.DropDownItems.Add(new ToolStripSeparator());
+        var finish = new ToolStripMenuItem("Завершать фразу двойным пробелом") { CheckOnClick = true };
+        finish.Click += (_, _) =>
+        {
+            _autoLayout.FinishOnDoubleSpace = _settings.FinishOnDoubleSpace = finish.Checked;
+            _autoLayout.Invalidate();
+            try { _store.Save(_settings); }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+            {
+                Notify("Настройка действует до перезапуска. Не удалось сохранить изменения.");
+            }
+        };
+        menu.DropDownItems.Add(finish);
         var status = new ToolStripMenuItem { Enabled = false };
         menu.DropDownItems.Add(status);
         menu.DropDownOpening += (_, _) =>
         {
             foreach (var item in menu.DropDownItems.OfType<ToolStripMenuItem>())
-                item.Checked = item.Tag is WritingMode mode && mode == writer.Mode;
+                if (item.Tag is WritingMode mode) item.Checked = mode == writer.Mode;
+            finish.Checked = _autoLayout.FinishOnDoubleSpace;
+            finish.Enabled = writer.Mode != WritingMode.Off && _autoLayout.Enabled;
             status.Text = !_autoLayout.Enabled || !_autoLayout.IsAvailable ? "Автоисправление выключено" :
                 writer.Mode == WritingMode.Off ? "Проверка письма выключена" :
-                writer.Failed ? "Модель недоступна · работают правила" :
+                writer.Failed || writer.Mode == WritingMode.Extended && writer.PunctuationFailed
+                    ? "Модель недоступна · работают правила" :
+                writer.Mode == WritingMode.Extended && writer.PunctuationLoaded
+                    ? $"Слова и пунктуация · правок за сеанс {writer.Corrections}" :
                 writer.Loaded ? $"Локальная модель · исправлений за сеанс {writer.Corrections}" :
                 "Локальная модель · запуск при наборе";
         };
@@ -180,6 +199,20 @@ public sealed class TrayIcon : IDisposable
 
         _settings.BubbleVisible = _watcher.Enabled;
         _store.Save(_settings);
+    }
+
+    private void OpenReview()
+    {
+        var window = WpfApp.Current.Windows.OfType<TextReviewWindow>().FirstOrDefault();
+        if (window is null)
+        {
+            window = new TextReviewWindow(_autoLayout.Dictionary, () => _autoLayout.Writing.Mode,
+                _autoLayout.SetReviewWindow, new ClipboardService().SetText);
+            window.Show();
+        }
+        if (window.WindowState == System.Windows.WindowState.Minimized)
+            window.WindowState = System.Windows.WindowState.Normal;
+        window.Activate();
     }
 
     private void OpenSettings()
