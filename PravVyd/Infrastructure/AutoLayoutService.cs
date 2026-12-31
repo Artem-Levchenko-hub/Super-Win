@@ -449,7 +449,7 @@ public sealed class AutoLayoutService : IDisposable
     {
         // Завершаем только ту же фразу в том же поле, включая уже введённый первый пробел.
         int revision = InputRevision;
-        var match = _guard.Verify(" ", true, edit.Before[..^1], Writing.Field, out _);
+        var match = _guard.Verify(" ", true, edit.Before[..^1], Writing.Field, out _, startedAt: _lastTyped);
         if (revision != InputRevision || match.Field is null || !match.PrefixMatches || !match.Field.AsSpan().SequenceEqual(Writing.Field) ||
             target.IsEdit && (!NativeMethods.TryGetSelection(target.Focus, out var start, out var end) ||
                 start != end || start != _continuation))

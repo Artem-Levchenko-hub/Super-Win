@@ -53,13 +53,20 @@ internal sealed class TextInputGuard
     public int[]? ReadyField => Origin is { IsCompletedSuccessfully: true } ? Origin.Result.Field : null;
 
     public Match Verify(string original, bool verifyText, string prefix, int[]? previousField,
-        out Task<Match>? delayed, bool endOnly = false)
+        out Task<Match>? delayed, bool endOnly = false, long? startedAt = null)
     {
         // Даже в нативном Edit замена нескольких слов требует точного совпадения всего суффикса.
-        var query = QueryAsync(verifyText || prefix.Length > 0 ? original : null, prefix, previousField, endOnly);
-        var timeout = endOnly ? 60 : _firstCheck || original == " " ? 120 : prefix.Length > 0 ? 90 : 60;
+        // Бюджет длиннее только на явное завершение двойным пробелом. Буквы не ждут его.
+        var timeout = endOnly ? 60 : original == " " ? 220 : _firstCheck ? 120 : prefix.Length > 0 ? 90 : 60;
+        // Отсчёт для второго пробела включает проверку регистра на этом же нажатии.
+        long deadline = (startedAt ?? Environment.TickCount64) + timeout;
+        delayed = null;
+        if (deadline <= Environment.TickCount64) return default;
+        var query = QueryAsync(verifyText || prefix.Length > 0 ? original : null, prefix, previousField,
+            endOnly, deadline);
         _firstCheck = false;
-        delayed = query.Wait(timeout) ? null : query;
+        int remaining = (int)Math.Clamp(deadline - Environment.TickCount64, 0, timeout);
+        delayed = query.Wait(remaining) ? null : query;
         return delayed is null ? query.Result : default;
     }
 
@@ -68,7 +75,8 @@ internal sealed class TextInputGuard
     public async Task<bool> MatchesAsync(string original) =>
         (await QueryAsync(original).ConfigureAwait(false)).Field is not null;
 
-    private Task<Match> QueryAsync(string? original, string prefix = "", int[]? previousField = null, bool endOnly = false)
+    private Task<Match> QueryAsync(string? original, string prefix = "", int[]? previousField = null,
+        bool endOnly = false, long deadline = 0)
     {
         // Зависший редактор не должен блокировать клавиатуру и накапливать запросы.
         var origin = Origin;
@@ -80,11 +88,14 @@ internal sealed class TextInputGuard
             var expected = id.AsSpan().SequenceEqual(previousField) ? prefix : "";
             var match = Check(original, id, expected, endOnly, out var incomplete);
             // WPF и Chromium могут ещё обрабатывать предыдущую автозамену или пробел.
-            // Повторно сверяем всё поле в пределах исходного лимита времени.
-            if (incomplete && !endOnly)
+            // Несколько снимков подряд могут отставать. Повторяем только точную
+            // проверку завершения, на том же элементе и в рамках одного ожидания.
+            for (int attempt = 0; incomplete && attempt < (endOnly ? 1 : 3); attempt++)
             {
+                if (Environment.TickCount64 + 5 >= deadline) break;
                 await Task.Delay(4).ConfigureAwait(false);
-                match = Check(original, id, expected, false, out _);
+                if (Environment.TickCount64 >= deadline) break;
+                match = Check(original, id, expected, endOnly, out incomplete);
             }
             return match;
         });
@@ -110,8 +121,15 @@ internal sealed class TextInputGuard
                 return default;
 
             var caret = ranges[0];
-            if (caret.CompareEndpoints(TextPatternRangeEndpoint.Start, caret, TextPatternRangeEndpoint.End) != 0
-                || caret.GetAttributeValue(TextPattern.IsReadOnlyAttribute) is true)
+            if (caret.CompareEndpoints(TextPatternRangeEndpoint.Start, caret, TextPatternRangeEndpoint.End) != 0)
+            {
+                // Во время замены одной буквы редактор кратко показывает выделение.
+                // Никогда не пишем в него. После двойного пробела ещё раз проверяем
+                // то же поле, отсутствие выделения и всю фразу с конца.
+                incomplete = !endOnly && original == " " && prefix.Length > 0;
+                return default;
+            }
+            if (caret.GetAttributeValue(TextPattern.IsReadOnlyAttribute) is true)
                 return default;
             // В однострочном поле Chromium последний пробел иногда уже за концом
             // DocumentRange. Пробел и слово перед ним всё равно проверяем буквально.
@@ -123,6 +141,14 @@ internal sealed class TextInputGuard
             var length = prefix.Length + original.Length;
             var moved = caret.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -length);
             var text = caret.GetText(length + 1);
+            // Chromium в contenteditable показывает только что набранный пробел как U+00A0.
+            // Исключение только для этого одного символа при завершении проверенной фразы.
+            bool trailingBlank = original == " " && prefix.Length > 0 && text.EndsWith('\u00a0');
+            incomplete = original == " " && prefix.Length > 0 && (text.Length < length ||
+                text.Length == length && (!text.StartsWith(prefix, StringComparison.Ordinal) ||
+                    !trailingBlank && !text.EndsWith(' ')));
+            if (incomplete || text.Length != -moved || !trailingBlank && !text.EndsWith(original, StringComparison.Ordinal))
+                return default;
             // Не судим о направлении по языку: в WPF и Chromium русская фраза
             // может находиться в абзаце с обратным ходом стрелок.
             bool? leftToRight = null;
@@ -139,14 +165,7 @@ internal sealed class TextInputGuard
                         leftToRight = flow is FlowDirections.Default;
                 }
             }
-            // Chromium в contenteditable показывает только что набранный пробел как U+00A0.
-            // Исключение только для этого одного символа при завершении проверенной фразы.
-            bool trailingBlank = original == " " && prefix.Length > 0 && text.EndsWith('\u00a0');
-            incomplete = original == " " && prefix.Length > 0 && (text.Length < length ||
-                text.Length == length && (!text.StartsWith(prefix, StringComparison.Ordinal) ||
-                    !trailingBlank && !text.EndsWith(' ')));
-            if (text.Length != -moved || !trailingBlank && !text.EndsWith(original, StringComparison.Ordinal) ||
-                ReadField() is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
+            if (ReadField() is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
                 return default;
             return new Match(id, text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal), leftToRight);
         }
