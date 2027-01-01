@@ -181,13 +181,17 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
 
     private static string Title(string text) => text.Length == 0 ? text : char.ToUpperInvariant(text[0]) + text[1..];
 
-    // Не ждём UIA на пробеле после «в» или «и». Ничего не передаём модели
+    // Не ждём UIA на пробеле после «в», «и» или короткого местоимения.
+    // Сразу после автозамены редактор может ещё обрабатывать её, когда
+    // пользователь уже набрал «я». Ничего не передаём модели
     // до подтверждения и не продолжаем цепочку из непроверенных слов.
     internal bool DeferConnector(string word, Task<TextInputGuard.Match>? check)
     {
         if (!_russian || !HasContext || _text.Length == 0 || Mode == WritingMode.Off ||
-            _connector != null || check == null ||
-            word is not ("в" or "и" or "а" or "к" or "с" or "у" or "о" or "но" or "на" or "во" or "по" or "за" or "не" or "из" or "до"))
+            _connector != null || check == null)
+            return false;
+        bool subject = LiveSentences && Mode == WritingMode.Extended && word is "я" or "мы" or "ты" or "вы" or "он";
+        if (!subject && word is not ("в" or "и" or "а" or "к" or "с" or "у" or "о" or "но" or "на" or "во" or "по" or "за" or "не" or "из" or "до"))
             return false;
         _connector = (word, check);
         return true;
@@ -295,7 +299,8 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         if (_connector is { } link)
         {
             _connector = null;
-            if (russian && direct is null && Same(field) && link.Check.IsCompletedSuccessfully && Same(link.Check.Result.Field))
+            if (russian && direct is null && Same(field) && link.Check.IsCompletedSuccessfully &&
+                link.Check.Result.PrefixMatches && Same(link.Check.Result.Field))
                 Remember(link.Word, true, field);
             else
                 Clear();

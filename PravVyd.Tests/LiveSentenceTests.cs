@@ -72,6 +72,31 @@ internal static class LiveSentenceTests
         Compose("Мы хотим что бы это работало пока я печатаю", "Мы хотим, чтобы это работало, пока я печатаю");
         Compose("Я уже на месте ты где", "Я уже на месте. Ты где");
         Compose("Я уже дома ты где я тебя жду", "Я уже дома. Ты где? Я тебя жду");
+        // После первой правки проверка поля для короткого «я» может закончиться
+        // позже пробела. Второй вопрос должен сохраниться до слова «жду».
+        writer.Applied("Я уже дома. Ты где", true, field);
+        var pronoun = new TaskCompletionSource<TextInputGuard.Match>();
+        expect(writer.Plan("я", true, null, null) is null && writer.DeferConnector("я", pronoun.Task) &&
+            !writer.NeedsPreview && !writer.DeferConnector("мы", pronoun.Task), "одна отложенная проверка после правки");
+        pronoun.SetResult(new TextInputGuard.Match([6, 1], true));
+        expect(writer.Plan("тебя", true, null, field) is null, "ждём сказуемого после местоимения");
+        writer.Remember("тебя", true, field);
+        expect(writer.Plan("жду", true, null, field) is { Before: "Ты где я тебя жду", After: "Ты где? Я тебя жду", Live: true },
+            "опоздавшая проверка того же поля сохраняет связный диалог");
+        foreach (var rejectedField in new int[]?[] { null, [6, 2], field })
+        {
+            writer.Remember("Ты где", true, field, restart: true);
+            var rejected = Task.FromResult(new TextInputGuard.Match(rejectedField, rejectedField != field));
+            expect(writer.DeferConnector("я", rejected) && writer.Plan("уже", true, null, field) is null &&
+                !writer.HasContext, "поле скрыто или сменилось между двумя словами");
+        }
+        writer.Remember("Ты где", true, field, restart: true);
+        expect(writer.DeferConnector("мы", new TaskCompletionSource<TextInputGuard.Match>().Task) &&
+            writer.Plan("уже", true, null, field) is null && !writer.HasContext, "не ждём зависший редактор");
+        writer.Remember("Ты где", true, field, restart: true);
+        writer.LiveSentences = false;
+        expect(!writer.DeferConnector("я", pronoun.Task), "отложенный разбор местоимения выключен");
+        writer.LiveSentences = true;
         Compose("Вы на месте мы вас ждём у входа", "Вы на месте? Мы вас ждём у входа");
         Compose("Как дела мы давно не виделись давай созвонимся", "Как дела? Мы давно не виделись. Давай созвонимся");
         Compose("Привет как у тебя дела давно тебя не видел давай встретимся завтра",
