@@ -103,6 +103,7 @@ internal static class SentenceTransitionTests
             !NativeMethods.HasPackageFamily(Environment.ProcessId, "PravVyd.Tests.NotARealPackage"),
             "неизвестный владелец поля не подтверждает поддержку заглавных");
 
+        CheckWpfEdits(expect);
         CheckLateResults(expect);
         var folder = Directory.CreateTempSubdirectory("PravVydTests-");
         try
@@ -119,6 +120,87 @@ internal static class SentenceTransitionTests
                 "встроенная модель по-прежнему работает");
         }
         finally { folder.Delete(recursive: true); }
+    }
+
+    // Воспроизводим только события приложения. Проверяем и промежуточное
+    // состояние, если виджет ещё не обработал всю очередь к следующему вводу.
+    private static void CheckWpfEdits(Action<bool, string> expect)
+    {
+        const string left = "всё готово";
+        foreach (string tail in new[] { "я", "я уже дома", "давай проверим", "ещё одно сообщение", "ещё одно замечание", string.Concat(Enumerable.Repeat("да", 24)) + "я" })
+        foreach (bool caps in new[] { false, true })
+        foreach (bool first in new[] { false, true })
+        foreach (bool rejectCapital in new[] { false, true })
+        {
+            string right = caps ? char.ToUpperInvariant(tail[0]) + tail[1..] : tail;
+            var edit = new WritingEdit(left + " " + tail, left + ". " + right) { Live = true };
+            var events = InputSimulator.WpfSentenceKeys(edit, first);
+            if (tail == "ещё одно сообщение")
+            {
+                expect(events.Length == 0, "слово с двойной гласной в сдвигаемом фрагменте сохраняется");
+                continue;
+            }
+            if (first && edit.Before.Length > WritingEdit.MaxLiveSuffix)
+            {
+                expect(events.Length == 0, "не расширяем до начала длинного поля");
+                continue;
+            }
+            string expected = rejectCapital ? left + ". " + tail + " " :
+                (first ? "В" : "в") + edit.After[1..] + " ";
+            string text = edit.Before + " ";
+            int cursor = text.Length;
+            bool shift = false, selected = false, safe = true;
+            string Letters(string s) => new string(s.Where(char.IsLetter).ToArray()).ToLowerInvariant();
+            string original = Letters(text);
+            foreach (var ev in events)
+            {
+                var key = ev.u.ki;
+                bool down = (key.dwFlags & NativeMethods.KEYEVENTF_KEYUP) == 0;
+                if (ev.type != NativeMethods.INPUT_KEYBOARD || key.dwExtraInfo != InputSimulator.ReplacementTag)
+                    safe = false;
+                if (key.wVk == NativeMethods.VK_SHIFT) { shift = down; continue; }
+                if (!down) continue;
+                if (key.wVk == NativeMethods.VK_LEFT && selected && !shift) selected = false;
+                else if (key.wVk == NativeMethods.VK_LEFT && cursor > 0 && !selected)
+                {
+                    cursor--;
+                    selected = shift;
+                }
+                else if (key.wVk == NativeMethods.VK_RIGHT && !shift && !selected && cursor < text.Length) cursor++;
+                else if (key.wVk == 0 && key.dwFlags == NativeMethods.KEYEVENTF_UNICODE && selected && !shift)
+                {
+                    if (rejectCapital && char.IsUpper((char)key.wScan)) continue;
+                    if (key.wScan == ' ' && cursor > 0 && text[cursor - 1] == ' ') { safe = false; break; }
+                    text = text[..cursor] + (char)key.wScan + text[(cursor + 1)..];
+                    selected = false;
+                    cursor++;
+                }
+                else if (key.wVk == NativeMethods.VK_SPACE && !shift && !selected && cursor == text.Length)
+                {
+                    text += " ";
+                    cursor++;
+                }
+                else { safe = false; break; }
+                int i = 0;
+                foreach (char c in Letters(text))
+                    if (i < original.Length && c == original[i]) i++;
+                if (i != original.Length) { safe = false; break; }
+            }
+            expect(safe && !shift && !selected && text == expected && cursor == text.Length,
+                $"WPF сохраняет буквы до завершения правки ({tail.Length}, {caps}, {first}, {rejectCapital})");
+        }
+        var dash = new WritingEdit("моя цель — узнать давай начнём", "моя цель — узнать. Давай начнём") { Live = true };
+        expect(InputSimulator.WpfSentenceKeys(dash, true).Length > 0, "тире в проверенном начале строки");
+        var doubled = new WritingEdit("всё готово давай сравним класс", "всё готово. Давай сравним класс") { Live = true };
+        expect(InputSimulator.WpfSentenceKeys(doubled, false).Length == 0 &&
+            InputSimulator.WpfSentenceKeys(doubled, true).Length == 0, "не рискуем потерять букву в удвоении");
+        var across = new WritingEdit("всё готово макет текста", "всё готово. Макет текста") { Live = true };
+        expect(InputSimulator.WpfSentenceKeys(across, false).Length == 0,
+            "не создаём временный повтор на границе слов");
+        var unchanged = new WritingEdit("класс уже тут давай проверим", "класс уже тут. Давай проверим") { Live = true };
+        expect(InputSimulator.WpfSentenceKeys(unchanged, true).Length > 0, "повтор в несдвигаемом начале допустим");
+        var unrelated = new WritingEdit("спорт", "спорт.") { Live = true };
+        expect(InputSimulator.WpfSentenceKeys(unrelated, false).Length == 0, "пропускаем постороннюю правку");
     }
 
     private static void CheckLateResults(Action<bool, string> expect)

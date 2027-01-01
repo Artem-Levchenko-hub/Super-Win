@@ -68,11 +68,101 @@ public static class InputSimulator
         return sent >= inputs.Length - 1;
     }
 
+    // В WPF режим замены мог быть включён до запуска службы. Место для
+    // знака уже есть в конце — принятый пробел. Переносим буквы справа
+    // налево, выделяя по одному символу. Даже при медленной обработке
+    // клавиш фрагмент целиком не исчезает. Ещё один пробел вводим в конце.
+    internal static NativeMethods.INPUT[] WpfSentenceKeys(WritingEdit edit, bool titleFirst)
+    {
+        int offset = edit.Start;
+        if (!edit.Live || !edit.SentenceStart(offset) && !edit.SentenceMark(offset)) return [];
+        int start = titleFirst ? 0 : offset;
+        if (edit.Before.Length - start is < 2 or > WritingEdit.MaxLiveSuffix) return [];
+        string before = edit.Before + " ";
+        // Вначале переносим исходную букву. Если поле откажется принять
+        // заглавную, выделенной останется та же строчная.
+        int title = edit.SentenceStart(offset) ? offset + 2 : -1;
+        char Moved(int i) => i == title ? before[i - 1] :
+            i == 0 ? char.ToUpperInvariant(before[0]) : edit.After[i];
+        bool WordStart(int i) => i > offset && before[i - 1] == ' ';
+        int length = before.Length - start;
+        int count = length * 4 + 2 + (title >= 0 ? 6 : 0);
+        for (int i = start; i < before.Length; i++)
+        {
+            // Шаг клавиши должен соответствовать одному символу.
+            if (!char.IsAsciiLetter(before[i]) && before[i] is not (>= 'А' and <= 'я' or 'Ё' or 'ё' or ' ' or ',' or '-' or '—' or ':'))
+                return [];
+            // При сдвиге удвоенной буквы («класс») временно возникнет
+            // третья. Маска может её отвергнуть и исказить слово. Решаем
+            // до отправки первого события. Начало до точки не сдвигается.
+            // На месте старого пробела временно соприкасаются также
+            // последняя и первая буквы соседних слов («макет текста»).
+            int previous = i - (WordStart(i) ? 2 : 1);
+            if (previous > offset && char.ToLowerInvariant(before[i]) == char.ToLowerInvariant(before[previous]))
+                return [];
+            if (WordStart(i))
+            {
+                if (before[i] == ' ' || Moved(i - 1) == ' ') return [];
+                count += 8;
+            }
+            if (before[i] != Moved(i)) count += 6;
+        }
+        var inputs = new NativeMethods.INPUT[count];
+        int pos = 0;
+        void Press(ushort vk)
+        {
+            inputs[pos++] = Key(vk, false, ReplacementTag);
+            inputs[pos++] = Key(vk, true, ReplacementTag);
+        }
+        void Change(char ch)
+        {
+            inputs[pos++] = Key(NativeMethods.VK_SHIFT, false, ReplacementTag);
+            Press(NativeMethods.VK_LEFT);
+            inputs[pos++] = Key(NativeMethods.VK_SHIFT, true, ReplacementTag);
+            inputs[pos++] = UnicodeKey(ch, false);
+            inputs[pos++] = UnicodeKey(ch, true);
+        }
+        void ChangeAt(int i)
+        {
+            char ch = Moved(i);
+            if (before[i] != ch) Change(ch);
+            if (i == title) Change(edit.After[i]);
+            Press(NativeMethods.VK_LEFT);
+        }
+        for (int i = before.Length - 1; i >= start; i--)
+        {
+            // Сначала занимаем старый разделитель. Иначе два соседних
+            // пробела на короткое время могут нарушить маску редактора.
+            if (WordStart(i))
+            {
+                Press(NativeMethods.VK_LEFT);
+                ChangeAt(i - 1);
+                Press(NativeMethods.VK_RIGHT);
+                Press(NativeMethods.VK_RIGHT);
+                ChangeAt(i);
+                Press(NativeMethods.VK_LEFT);
+                i--;
+                continue;
+            }
+            ChangeAt(i);
+        }
+        for (int i = 0; i < length; i++) Press(NativeMethods.VK_RIGHT);
+        Press(NativeMethods.VK_SPACE);
+        return pos == inputs.Length ? inputs : [];
+    }
+
     // После проверки каретки в конце поля возвращаем только изменившийся
     // хвост. В режиме Insert ввод знака перед оставшимися буквами затёр бы
     // пробел и сдвинул бы следующую правку на один символ.
-    internal static bool TrySentence(WritingEdit edit, bool afterSpace, bool titleFirst)
+    internal static bool TrySentence(WritingEdit edit, bool afterSpace, bool titleFirst, bool wpf = false)
     {
+        if (wpf)
+        {
+            if (!afterSpace) return false;
+            var inputs = WpfSentenceKeys(edit, titleFirst);
+            return inputs.Length > 0 && NativeMethods.SendInput((uint)inputs.Length, inputs,
+                Marshal.SizeOf<NativeMethods.INPUT>()) >= inputs.Length - 1;
+        }
         int offset = edit.Start;
         if (!edit.Live || !edit.SentenceStart(offset) && !edit.SentenceMark(offset)) return false;
         int start = titleFirst ? 0 : offset;

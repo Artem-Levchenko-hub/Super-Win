@@ -564,7 +564,7 @@ public sealed class AutoLayoutService : IDisposable
                 bool sentence = edit.SentenceMark(offset) || edit.SentenceStart(offset);
                 bool first = sentence && result.FromStart && (result.MessageEditor || AcceptsCapitals(field)) && CanTitleFirst(edit);
                 ClearPhrase();
-                if (sentence ? InputSimulator.TrySentence(edit, afterSpace: true, first) :
+                if (sentence ? InputSimulator.TrySentence(edit, afterSpace: true, first, result.Wpf) :
                     InputSimulator.TryReplaceWord(edit.After[offset..], edit.Before.Length - offset + 1))
                 {
                     Writing.Applied(edit.After, true, field, clipped);

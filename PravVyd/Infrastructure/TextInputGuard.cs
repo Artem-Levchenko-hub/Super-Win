@@ -65,7 +65,7 @@ internal sealed class TextInputGuard
     }
 
     internal readonly record struct Match(int[]? Field, bool PrefixMatches, bool? LeftToRight = null,
-        bool MessageEditor = false, bool FromStart = false);
+        bool MessageEditor = false, bool FromStart = false, bool Wpf = false);
 
     // Не читаем другие участки документа и не печатаем пробные символы. В обычной
     // строке ввода по-прежнему нужна заглавная, набранная самим пользователем.
@@ -210,10 +210,11 @@ internal sealed class TextInputGuard
             bool fromStart = purpose is Purpose.AfterSpace or Purpose.AfterSentence && document != null &&
                 caret.CompareEndpoints(TextPatternRangeEndpoint.Start, document, TextPatternRangeEndpoint.Start) == 0;
             bool matched = text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal);
+            bool wpf = navigation && field.Cached.FrameworkId == "WPF";
             // Проверка фокуса последняя. Даже в пределах одного HWND мог смениться редактор.
             if (ReadField() is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
                 return default;
-            return new Match(id, matched, leftToRight, matched && leftToRight == true && editor, fromStart && matched);
+            return new Match(id, matched, leftToRight, matched && leftToRight == true && editor, fromStart && matched, wpf);
         }
         catch (Exception)
         {
