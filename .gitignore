@@ -4,6 +4,8 @@ obj/
 *.user
 personal-words.txt
 learned-v1.dat*
+sentences-v1.dat*
+ru-punct-big.pvb
 
 # IDE
 .vs/

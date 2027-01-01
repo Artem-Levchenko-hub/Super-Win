@@ -5,8 +5,15 @@ using System.Text;
 
 namespace PravVyd.Infrastructure;
 
+internal interface IPunctuationEncoder
+{
+    void AppendWord(ReadOnlySpan<char> word, List<int> ids);
+    ReadOnlySpan<float> Output(int index);
+    void Forward(ReadOnlySpan<int> ids);
+}
+
 /// <summary>Общая часть двух трёхслойных BERT. Буферы переиспользуются только на потоке модели.</summary>
-internal sealed class BertEncoder
+internal sealed class BertEncoder : IPunctuationEncoder
 {
     public const int Width = 312;
     private const int Middle = 600, Heads = 12, Head = Width / Heads, Max = 64;
@@ -73,7 +80,9 @@ internal sealed class BertEncoder
     }
 
     // WordPiece. При неизвестной части меняем всё слово на один UNK.
-    public void AppendWord(ReadOnlySpan<char> word, List<int> ids)
+    public void AppendWord(ReadOnlySpan<char> word, List<int> ids) => AppendWord(_tokens, word, ids);
+
+    internal static void AppendWord(Dictionary<string, int> tokens, ReadOnlySpan<char> word, List<int> ids)
     {
         var start = ids.Count;
         for (int offset = 0; offset < word.Length;)
@@ -81,7 +90,7 @@ internal sealed class BertEncoder
             int end = word.Length;
             int id = 1;
             for (; end > offset; end--)
-                if (_tokens.TryGetValue((offset > 0 ? "##" : "") + word[offset..end].ToString(), out id))
+                if (tokens.TryGetValue((offset > 0 ? "##" : "") + word[offset..end].ToString(), out id))
                     break;
             if (end == offset)
             {
@@ -108,6 +117,8 @@ internal sealed class BertEncoder
     }
 
     public ReadOnlySpan<float> Output(int index) => Row(_x, index);
+
+    void IPunctuationEncoder.Forward(ReadOnlySpan<int> ids) => Forward(ids);
 
     public void Forward(ReadOnlySpan<int> ids, int mask = -1)
     {

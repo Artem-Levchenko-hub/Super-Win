@@ -2,7 +2,7 @@ namespace PravVyd.Infrastructure;
 
 /// <summary>Новый фрагмент фразы может объяснить, где окончилась предыдущая мысль.
 /// На входе только контекст одного поля и готовые оценки фоновой модели.</summary>
-internal static class RussianSentences
+internal static partial class RussianSentences
 {
     private static bool Subject(string word) => word is "я" or "ты" or "он" or "она" or "мы" or "вы" or "они";
 
@@ -234,9 +234,9 @@ internal static class RussianSentences
     }
 
     internal static string? Boundary(string text, ReadOnlySpan<MarkScores> scores, bool clipped, bool capitalize,
-        int pauseAt = -1)
+        int pauseAt = -1, ReadOnlySpan<MarkScores> detail = default)
     {
-        if (clipped || text.Length is < 7 or > 266) return null;
+        if (text.Length is < 7 or > 266 || clipped && detail.IsEmpty && scores.IsEmpty) return null;
         var words = text.ToLowerInvariant().Split(' ');
         if (words.Length is < 3 or > 32) return null;
         for (int i = 0; i < words.Length; i++)
@@ -245,7 +245,7 @@ internal static class RussianSentences
             if (words[i].Length == 0) return null;
         }
         int at = text.Length;
-        for (int count = 1; count <= 4 && words.Length - count >= 2; count++)
+        for (int count = 1; count <= SentenceProfile.LookAhead && words.Length - count >= 2; count++)
         {
             at = text.LastIndexOf(' ', at - 1);
             if (at < 1 || text.Length - at > WritingEdit.MaxLiveSuffix) return null;
@@ -254,7 +254,7 @@ internal static class RussianSentences
             int k = words.Length - count;
             var left = words.AsSpan(0, k);
             var right = words.AsSpan(k);
-            if (AwaitingReply(left, right)) continue;
+            if (AwaitingReply(left, right) || QuotedContent(left)) continue;
             bool upper = char.IsUpper(text[at + 1]);
             if (upper && left[^1] is "файл" or "папку" or "книгу" or "фильм" or "проект" or "кнопку"
                 or "приложение" or "раздел" or "команду" or "статью" or "страницу" or "сайт") continue;
@@ -265,15 +265,33 @@ internal static class RussianSentences
             if (right[0] == "спасибо" && !Ready(left[^1]) && !question) continue;
             int seen = words.Length - scores.Length is 0 or 1 ? scores.Length - k : 0;
             var score = seen > 0 ? scores[k - 1] : default;
+            int depth = words.Length - detail.Length is 0 or 1 ? detail.Length - k : 0;
+            var extra = depth > 0 ? detail[k - 1] : default;
             var probability = score.Period + score.Question + score.Exclamation;
             bool strong = probability >= .57f && score.Comma < .22f && probability > score.Plain;
             // После «скажи» и «сообщи» дальше может идти содержание
             // вопроса, поэтому здесь не завершаем просьбу автоматически.
             bool followUp = right[0] is "я" or "мы" && ContactClause(left) >= 0;
             if (followUp && (!Intent(right) || left[0] is "скажи" or "скажите" or "сообщи" or "сообщите")) continue;
-            if (!followUp && !(Complete(left, question) && NewThought(left, right, question, strong)) &&
-                !Predicted(left, right, score, seen > 0 ? scores[k].InitialCapital : 0, seen, upper, at == pauseAt)) continue;
-            char mark = question ? '?' : Greeting(left) || Thanks(left) ? '!' : RussianPunctuation.ReviewEnd(text[..at], score);
+            // После «давай проверим» местоимение часто вводит предмет проверки.
+            // Явный ответ узнаём по паузе, ручной заглавной и согласованному глаголу.
+            bool explicitReply = upper && at == pauseAt && left is ["давай" or "давайте", "проверим"] &&
+                right is ["я" or "мы", "сейчас" or "уже", _, ..] && RussianGrammar.IsPredicate(right[0], right[2]) &&
+                !right.Contains("или") && !right.Contains("ли");
+            bool established = !clipped && (followUp || explicitReply ||
+                Complete(left, question) && NewThought(left, right, question, strong));
+            if (!established && !clipped && (score.Boundary == 0 || upper || at == pauseAt) && !Linked(left, right))
+                established = Predicted(left, right, score, seen > 0 ? scores[k].InitialCapital : 0, seen, upper, at == pauseAt);
+            // Если один из разборов отстаёт, он не получает подтверждение
+            // за счёт более нового. При обрезке начала нужны три слова справа.
+            int needed = clipped ? 3 : 2;
+            if (seen < needed) score = default;
+            if (depth < needed) extra = default;
+            if (!established && !Transition(left, right, score, extra, Math.Max(seen, depth),
+                seen >= needed ? scores[k].InitialCapital : 0, depth >= needed ? detail[k].InitialCapital : 0,
+                clipped, at == pauseAt)) continue;
+            char mark = !clipped && question ? '?' : !clipped && (Greeting(left) || Thanks(left)) ? '!' :
+                EndOfThought(text[..at], left, score, extra, clipped);
             char initial = text[at + 1];
             if (capitalize) initial = char.ToUpperInvariant(initial);
             return string.Concat(text.AsSpan(0, at), $"{mark} {initial}", text.AsSpan(at + 2));

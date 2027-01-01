@@ -368,6 +368,8 @@ WritingRulesTests.Run(Expect);
 GrammarTests.Run(Expect);
 ConversationTests.Run(Expect);
 LiveSentenceTests.Run(standard, Expect);
+SentenceTransitionTests.Run(standard, Expect);
+if (args is ["--sentence-model", var folder]) SentenceTransitionTests.CheckModel(folder, Expect);
 FluencyTests.Run(Expect);
 PunctuationTests.Run(standard, Expect);
 TextReviewTests.Run(standard, Expect);

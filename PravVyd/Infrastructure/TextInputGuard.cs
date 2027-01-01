@@ -22,6 +22,8 @@ internal sealed class TextInputGuard
         {
             request.Add(AutomationElement.FrameworkIdProperty);
             request.Add(AutomationElement.ControlTypeProperty);
+            request.Add(AutomationElement.ClassNameProperty);
+            request.Add(AutomationElement.ProcessIdProperty);
         }
         using var active = request.Activate();
         var field = AutomationElement.FocusedElement;
@@ -62,8 +64,24 @@ internal sealed class TextInputGuard
         return before.Field is { } id && id.AsSpan().SequenceEqual(current.Field) ? current : default;
     }
 
-    internal readonly record struct Match(int[]? Field, bool PrefixMatches, bool? LeftToRight = null);
-    internal enum Purpose { Edit, ConfirmEnd, EditAtEnd, AfterSpace }
+    internal readonly record struct Match(int[]? Field, bool PrefixMatches, bool? LeftToRight = null,
+        bool MessageEditor = false, bool FromStart = false);
+
+    // Не читаем другие участки документа и не печатаем пробные символы. В обычной
+    // строке ввода по-прежнему нужна заглавная, набранная самим пользователем.
+    private static bool IsMessageEditor(AutomationElement field)
+    {
+        var info = field.Cached;
+        // Chromium представляет редактируемый абзац без роли textbox как Group.
+        if (info.FrameworkId != "Chrome" || info.ControlType != ControlType.Group &&
+            info.ControlType != ControlType.Edit && info.ControlType != ControlType.Document) return false;
+        if (info.ClassName?.Split(' ').Contains("ProseMirror") != true) return false;
+        // Класс HTML сам по себе не исключает маску. Разрешение на первый
+        // ввод прописной ограничено редактором сообщений настольного Codex.
+        return NativeMethods.HasPackageFamily(info.ProcessId, "OpenAI.Codex_2p2nqsd0c76g0");
+    }
+
+    internal enum Purpose { Edit, ConfirmEnd, EditAtEnd, AfterSpace, AfterSentence }
     public int[]? ReadyField => Origin is { IsCompletedSuccessfully: true } ? Origin.Result.Field : null;
 
     public Match Verify(string original, bool verifyText, string prefix, int[]? previousField,
@@ -71,7 +89,7 @@ internal sealed class TextInputGuard
     {
         // Даже в нативном Edit замена нескольких слов требует точного совпадения всего суффикса.
         // Бюджет длиннее только на явное завершение двойным пробелом. Буквы не ждут его.
-        var timeout = purpose == Purpose.ConfirmEnd ? 60 : purpose == Purpose.AfterSpace ? 90 : original == " " ? 220 :
+        var timeout = purpose == Purpose.ConfirmEnd ? 60 : purpose is Purpose.AfterSpace or Purpose.AfterSentence ? 90 : original == " " ? 220 :
             _firstCheck ? 120 : prefix.Length > 0 ? 90 : 60;
         // Отсчёт для второго пробела включает проверку регистра на этом же нажатии.
         long deadline = (startedAt ?? Environment.TickCount64) + timeout;
@@ -129,6 +147,7 @@ internal sealed class TextInputGuard
                 return default;
             if (original is null)
                 return new Match(id, true);
+            bool editor = purpose == Purpose.AfterSentence && IsMessageEditor(field);
             if (!field.TryGetCurrentPattern(TextPattern.Pattern, out var pattern))
                 return default;
 
@@ -149,13 +168,14 @@ internal sealed class TextInputGuard
                 return default;
             // В однострочном поле Chromium последний пробел иногда уже за концом
             // DocumentRange. Пробел и слово перед ним всё равно проверяем буквально.
-            if (purpose != Purpose.Edit && caret.CompareEndpoints(TextPatternRangeEndpoint.End,
-                    ((TextPattern)pattern).DocumentRange, TextPatternRangeEndpoint.End) < 0)
+            var document = purpose == Purpose.Edit ? null : ((TextPattern)pattern).DocumentRange;
+            if (document != null && caret.CompareEndpoints(TextPatternRangeEndpoint.End,
+                    document, TextPatternRangeEndpoint.End) < 0)
             {
                 // Сразу после пробела Chromium может показать новый конец
                 // документа вместе со старой кареткой. Только повторная полная
                 // сверка вправе подтвердить ввод. В середине текста не пишем.
-                incomplete = purpose == Purpose.AfterSpace;
+                incomplete = purpose is Purpose.AfterSpace or Purpose.AfterSentence;
                 return default;
             }
 
@@ -187,9 +207,13 @@ internal sealed class TextInputGuard
                         leftToRight = flow is FlowDirections.Default;
                 }
             }
+            bool fromStart = purpose is Purpose.AfterSpace or Purpose.AfterSentence && document != null &&
+                caret.CompareEndpoints(TextPatternRangeEndpoint.Start, document, TextPatternRangeEndpoint.Start) == 0;
+            bool matched = text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal);
+            // Проверка фокуса последняя. Даже в пределах одного HWND мог смениться редактор.
             if (ReadField() is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
                 return default;
-            return new Match(id, text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal), leftToRight);
+            return new Match(id, matched, leftToRight, matched && leftToRight == true && editor, fromStart && matched);
         }
         catch (Exception)
         {

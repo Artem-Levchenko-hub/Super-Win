@@ -1,3 +1,4 @@
+using Microsoft.Win32.SafeHandles;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -6,6 +7,25 @@ namespace PravVyd.Infrastructure;
 /// <summary>Тонкая обёртка над Win32 user32. Прячет P/Invoke от остального кода (R-02).</summary>
 internal static class NativeMethods
 {
+    [DllImport("kernel32.dll", ExactSpelling = true)]
+    private static extern SafeProcessHandle OpenProcess(uint access, bool inheritHandle, uint processId);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern int GetPackageFamilyName(SafeProcessHandle process, ref uint length, StringBuilder family);
+
+    // Запрашиваем только имя семейства пакета. Каталог установки и версия могут меняться.
+    internal static bool HasPackageFamily(int processId, string expected)
+    {
+        if (processId <= 0) return false;
+        const uint queryLimitedInformation = 0x1000;
+        using var process = OpenProcess(queryLimitedInformation, false, (uint)processId);
+        if (process.IsInvalid) return false;
+        uint length = (uint)expected.Length + 1;
+        var name = new StringBuilder((int)length);
+        return GetPackageFamilyName(process, ref length, name) == 0 &&
+            string.Equals(name.ToString(), expected, StringComparison.OrdinalIgnoreCase);
+    }
+
     // --- Clipboard ---
     [DllImport("user32.dll")]
     public static extern uint GetClipboardSequenceNumber();

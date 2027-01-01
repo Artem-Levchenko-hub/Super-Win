@@ -7,8 +7,12 @@ internal readonly record struct WritingEdit(string Before, string After)
     internal const int MaxLiveSuffix = 50;
     internal bool Live { get; init; }
     internal bool ExpandWord { get; init; }
-    // Точка и заглавная — одна правка с точным положением буквы.
-    // Ни одна исходная буква не должна быть удалена ради вставки знака.
+    // Одна граница с точным положением знака и, если поле позволяет, заглавной.
+    internal bool SentenceMark(int offset) =>
+        offset > 0 && offset + 1 < Before.Length && After.Length == Before.Length + 1 &&
+        Before[offset] == ' ' && After[offset] is '.' or '?' or '!' && After[offset + 1] == ' ' &&
+        Before.AsSpan(offset + 1).SequenceEqual(After.AsSpan(offset + 2));
+
     internal bool SentenceStart(int offset) =>
         offset > 0 && offset + 1 < Before.Length && After.Length == Before.Length + 1 &&
         Before[offset] == ' ' && After[offset] is '.' or '?' or '!' && After[offset + 1] == ' ' &&
@@ -115,10 +119,14 @@ internal readonly record struct WritingEdit(string Before, string After)
 }
 
 /// <summary>Короткое окно ввода. Решение живёт только до следующего пробела в том же поле.</summary>
-internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode initial) : IDisposable
+internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode initial, string? modelFolder = null) : IDisposable
 {
     private readonly NeuralContext _network = new();
-    private readonly PunctuationContext _marks = new();
+    private readonly PunctuationContext _marks = new(modelFolder);
+    // Быстрая модель работает независимо. Дополнительная может опоздать или отсутствовать.
+    private readonly PunctuationContext? _sentences = modelFolder != null && WideEncoder.Supported &&
+        System.IO.File.Exists(System.IO.Path.Combine(modelFolder, SentenceProfile.WideName))
+        ? new PunctuationContext(modelFolder, large: true) : null;
     private volatile WritingMode _mode = initial;
     private long _forecast, _reverse;
     private string _text = "", _next = "";
@@ -148,6 +156,8 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     public bool Failed => _network.Failed;
     public bool PunctuationLoaded => _marks.Loaded;
     public bool PunctuationFailed => _marks.Failed;
+    internal bool PersonalBoundaries => _marks.Calibrated;
+    internal bool DetailedBoundaries => _sentences?.Loaded == true && !_sentences.Failed;
     public bool HasContext => Field is not null || InLiteral;
     public bool NeedsRightContext => _unknown is not null && Mode == WritingMode.Extended;
     public bool NeedsPreview => Mode == WritingMode.Extended && !InLiteral && HasContext && _afterStop is null &&
@@ -167,6 +177,7 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         _clipped = false;
         _network.Clear();
         _marks.Clear();
+        _sentences?.Clear();
     }
 
     private static bool Letters(string word, bool russian) => russian ? RussianPunctuation.IsWord(word)
@@ -254,6 +265,7 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
             var last = _text[(_text.LastIndexOf(' ') + 1)..];
             if (CanCheck(last, russian)) _unknown = last;
             if (russian) _marks.Remember(_text);
+            if (russian && LiveSentences) _sentences?.Remember(_text);
         }
 
         // Прогноз для следующего слова готовится, пока человек его набирает.
@@ -266,9 +278,10 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     public void Preview(string? input, bool russian, int[]? field)
     {
         if (!NeedsPreview || !Same(field) || russian != _russian || input is not { Length: >= 1 and <= 22 }
-            || input.Length == 1 && input != "Я"
+            || input.Length == 1 && input != "Я" && !(russian && LiveSentences && input is "я" or "у" or "в" or "а" or "и")
             || !Letters(input, russian) || !Known(input, russian)) return;
         if (russian) _marks.Preview(_text, input);
+        if (russian && LiveSentences) _sentences?.Preview(_text, input);
         if (!NeedsRightContext) return;
         _next = input;
         var left = _text[..^_unknown!.Length].TrimEnd();
@@ -292,6 +305,19 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     internal bool ConfirmsCapital(int[]? field, Task<TextInputGuard.Match>? check) =>
         CapitalizeAfterStop && Mode != WritingMode.Off && _afterStop is not null && Same(field) &&
         check is { IsCompletedSuccessfully: true } && check.Result.PrefixMatches && Same(check.Result.Field);
+
+    // Вызывается после подтверждения конца текста в редакторе сообщений.
+    // Разрешение относится к одной границе, не ко всем правкам регистра в этом окне.
+    internal WritingEdit TitleInEditor(WritingEdit edit)
+    {
+        int offset = edit.Start;
+        if (!CapitalizeAfterStop || !LiveSentences || Mode != WritingMode.Extended ||
+            !edit.Live || !edit.SentenceMark(offset)) return edit;
+        int at = offset + 2;
+        if (edit.After[at] is not (>= 'а' and <= 'я' or 'ё')) return edit;
+        var title = edit with { After = edit.After[..at] + char.ToUpperInvariant(edit.After[at]) + edit.After[(at + 1)..] };
+        return title.ChangesPersonal(dictionary) ? edit : title;
+    }
 
     public WritingEdit? Plan(string original, bool russian, string? direct, int[]? field, bool places = true,
         bool canCheckLimit = false, bool checkSpace = false)
@@ -319,8 +345,10 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         {
             // Используем уже готовый прогноз. Ни ожидания фоновой модели,
             // ни обращения к редактору для построения варианта не требуется.
-            var split = !CapitalizeAfterStop || places
-                ? RussianSentences.Boundary(before, scores, _clipped, CapitalizeAfterStop, _pauseAt) : null;
+            // В незнакомом поле можно вставить знак без замены букв.
+            var deep = _sentences?.Read(prefix + bare) ?? [];
+            var split = RussianSentences.Boundary(before, scores, _clipped,
+                CapitalizeAfterStop && places, _pauseAt, deep);
             var improved = split ?? RussianSentences.Connect(before, _clipped, _pauseAt) ??
                 RussianFluency.Correct(before, _clipped);
             if (improved != null)
@@ -383,6 +411,21 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
             candidate = dictionary.UniqueRussianTypo(bare);
         if (candidate is null || !Known(candidate, russian)) return null;
         return new WritingEdit(before, prefix + candidate + original[bare.Length..]);
+    }
+
+    // К отпусканию пробела модель могла закончить разбор последнего слова.
+    // Ничего не ждём. Не разрешаем произвольную правку из фонового потока.
+    internal WritingEdit? OnSpaceReleased(int[] field, bool capitals)
+    {
+        if (!LiveSentences || Mode != WritingMode.Extended || !_russian || !Same(field) ||
+            _connector != null || InLiteral || _text.Length < 7 || !char.IsLetter(_text[^1])) return null;
+        var marks = _marks.Read(_text);
+        var deep = _sentences?.Read(_text) ?? [];
+        if (marks.Length == 0 && deep.Length == 0) return null;
+        string? after = RussianSentences.Boundary(_text, marks, _clipped, CapitalizeAfterStop && capitals, _pauseAt, deep);
+        if (after == null) return null;
+        var edit = new WritingEdit(_text, after) { Live = true };
+        return edit.IsSafeLiveEdit && !edit.ChangesPersonal(dictionary) ? edit : null;
     }
 
     // Второй пробел — явный конец фразы. Первый уже находится в поле.
@@ -463,5 +506,6 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     {
         _network.Dispose();
         _marks.Dispose();
+        _sentences?.Dispose();
     }
 }

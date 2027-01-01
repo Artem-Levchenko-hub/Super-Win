@@ -26,6 +26,7 @@ public sealed class AutoLayoutService : IDisposable
     private Task<TextInputGuard.Match>? _lateCapital;
     private sealed record PendingSpace(WritingEdit Edit, int[] Field, InputTarget Target, int Revision);
     private PendingSpace? _pendingSpace;
+    private int? _checkOnRelease;
     private long _lastTyped;
     private DispatcherTimer _expiry = null!;
     private readonly TextInputGuard _guard = new();
@@ -73,7 +74,7 @@ public sealed class AutoLayoutService : IDisposable
         _dictionary = dict;
         _word = new AutoLayoutWord(dict);
         FinishOnDoubleSpace = settings.FinishOnDoubleSpace;
-        Writing = new WritingAssistant(dict, settings.Writing)
+        Writing = new WritingAssistant(dict, settings.Writing, SentenceProfile.Folder)
         {
             CapitalizeAfterStop = settings.CapitalizeAfterStop, LiveSentences = settings.LiveSentences
         };
@@ -125,6 +126,13 @@ public sealed class AutoLayoutService : IDisposable
                     {
                         _spaceReleased = true;
                         if (_pendingSpace is { } pending) CompleteSpace(pending);
+                        else if (_checkOnRelease is { } current)
+                        {
+                            _checkOnRelease = null;
+                            if (Enabled && current == InputRevision && Writing.Field is { } field &&
+                                Writing.OnSpaceReleased(field, AcceptsCapitals(field)) is { } edit)
+                                CompleteSpace(new PendingSpace(edit, field, _target, current));
+                        }
                     }
                     return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
                 }
@@ -157,6 +165,7 @@ public sealed class AutoLayoutService : IDisposable
         _example = null;
         _lateCapital = null;
         _pendingSpace = null;
+        _checkOnRelease = null;
         _continuation = null;
     }
 
@@ -172,6 +181,7 @@ public sealed class AutoLayoutService : IDisposable
 
     private bool OnKeyDown(int vk, bool shift, bool caps)
     {
+        _checkOnRelease = null;
         // При быстром наборе следующая клавиша может прийти до отпускания
         // пробела. Отменяем замену, но на следующем пробеле сможем заново
         // проверить уже более длинную фразу, включая пропущенную границу.
@@ -451,6 +461,8 @@ public sealed class AutoLayoutService : IDisposable
             _phrase.Resolve(original, null, null, ready, prefixMatches: true);
             if (ready != null || !russian || !Writing.DeferConnector(original, _guard.Origin))
                 Writing.Remember(original, russian, ready);
+            if (!target.IsEdit && russian && ready != null && Writing.LiveSentences &&
+                Writing.Mode == WritingMode.Extended && _phrase.Prefix.Length == 0) _checkOnRelease = InputRevision;
             _continuation = _start + (uint)original.Length + 1;
             if (_phrase.Field is not null || Writing.HasContext)
                 _expiry.Start();
@@ -538,7 +550,9 @@ public sealed class AutoLayoutService : IDisposable
             field.AsSpan().SequenceEqual(Writing.Field) && !_overtype.Exists(id => field.AsSpan().SequenceEqual(id));
         if (valid)
         {
-            var result = _guard.Verify(" ", true, edit.Before, field, out _, TextInputGuard.Purpose.AfterSpace);
+            bool checkEditor = Writing.CapitalizeAfterStop && !AcceptsCapitals(field) && edit.SentenceMark(edit.Start);
+            var result = _guard.Verify(" ", true, edit.Before, field, out _,
+                checkEditor ? TextInputGuard.Purpose.AfterSentence : TextInputGuard.Purpose.AfterSpace);
             if (result.PrefixMatches && result.LeftToRight == true && field.AsSpan().SequenceEqual(result.Field) &&
                 InputRevision == revision && Enabled && Writing.LiveSentences && Writing.Mode == WritingMode.Extended &&
                 (!edit.SentenceStart(edit.Start) || Writing.CapitalizeAfterStop && AcceptsCapitals(field)) &&
@@ -546,8 +560,12 @@ public sealed class AutoLayoutService : IDisposable
             {
                 bool clipped = Writing.Clipped;
                 int offset = edit.Start;
+                if (result.MessageEditor) edit = Writing.TitleInEditor(edit);
+                bool sentence = edit.SentenceMark(offset) || edit.SentenceStart(offset);
+                bool first = sentence && result.FromStart && (result.MessageEditor || AcceptsCapitals(field)) && CanTitleFirst(edit);
                 ClearPhrase();
-                if (InputSimulator.TryReplaceWord(edit.After[offset..], edit.Before.Length - offset + 1))
+                if (sentence ? InputSimulator.TrySentence(edit, afterSpace: true, first) :
+                    InputSimulator.TryReplaceWord(edit.After[offset..], edit.Before.Length - offset + 1))
                 {
                     Writing.Applied(edit.After, true, field, clipped);
                     if (Writing.HasContext) _expiry.Start();
@@ -556,6 +574,14 @@ public sealed class AutoLayoutService : IDisposable
             }
         }
         ClearPhrase();
+    }
+
+    private bool CanTitleFirst(WritingEdit edit)
+    {
+        if (!Writing.CapitalizeAfterStop || Writing.Clipped || edit.Before.Length > WritingEdit.MaxLiveSuffix ||
+            edit.Before[0] is not (>= 'а' and <= 'я' or 'ё')) return false;
+        var first = edit.Before[..edit.Before.IndexOf(' ')].TrimEnd(',');
+        return first.All(char.IsLower) && !_dictionary.ProtectedSpelling(first);
     }
 
     private bool TryFinish(InputTarget target, WritingEdit edit)
@@ -607,7 +633,13 @@ public sealed class AutoLayoutService : IDisposable
         if (!arrows && (insert || capitals || edit.Live) ||
             (insert || edit.Live) && _overtype.Exists(id => field.AsSpan().SequenceEqual(id)))
             return false;
-        bool sent = edit.Live && growth > 0 && target.IsEdit
+        bool sentence = edit.Live && (split || edit.SentenceMark(offset));
+        bool titleFirst = false;
+        if (sentence && target.IsEdit && !clipped && AcceptsCapitals(field))
+            titleFirst = _start + (uint)typed == edit.Before.Length && CanTitleFirst(edit);
+        bool sent = sentence
+            ? InputSimulator.TrySentence(edit, afterSpace: false, titleFirst)
+            : edit.Live && growth > 0 && target.IsEdit
             ? InputSimulator.TryReplaceWord(edit.After[offset..], edit.Before.Length - offset)
             : capitals
             ? InputSimulator.TrySubstitutions(edit, offset)

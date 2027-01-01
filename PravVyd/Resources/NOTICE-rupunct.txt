@@ -6,6 +6,14 @@ Adaptation: filtered Russian lowercase WordPiece vocabulary, int8 per-row
 weights, 64 positions, punctuation probabilities grouped across case labels.
 Reproduction: tools/pack_rubert.py --punctuation
 
+RUPunct_big (Russian Punctuation Research, optional, not bundled)
+https://huggingface.co/RUPunct/RUPunct_big/tree/d05f73afd84b57a45b83238c35b866bc625fe247
+The upstream model card specifies the MIT license.
+Data-only safetensors conversion, revision dc730df107c0dc791f799599d5e2ab7f1ba6103a.
+Filtered Russian WordPiece vocabulary, per-row int8 weights, 64 positions,
+blocked encoder matrices for AVX-512 BW with dynamic activation quantization.
+Reproduce with tools/pack_rubert.py --large ru-punct-big.pvb <source directory>
+
 MIT License
 Copyright (c) RUPunct authors and contributors
 

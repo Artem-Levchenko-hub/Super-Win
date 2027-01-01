@@ -11,7 +11,7 @@ internal sealed class LatestAnalysis<TInput, TOutput> : IDisposable where TOutpu
     private readonly object _gate = new();
     private Request? _pending;
     private Result? _ready;
-    private long _id;
+    private long _id, _allowedPrevious;
     private bool _stopped;
     private volatile bool _loaded, _failed;
     public bool Loaded => _loaded;
@@ -24,11 +24,14 @@ internal sealed class LatestAnalysis<TInput, TOutput> : IDisposable where TOutpu
             Priority = ThreadPriority.BelowNormal }.Start();
     }
 
-    public long Submit(TInput input)
+    public long Submit(TInput input, long acceptPrevious = 0)
     {
         lock (_gate)
         {
             if (_stopped || _failed) return 0;
+            // Только один предшественник, когда вызывающий подтвердил точный
+            // префикс. В остальных режимах нужен только последний результат.
+            _allowedPrevious = acceptPrevious == _id ? acceptPrevious : 0;
             var request = new Request(++_id, input);
             _pending = request;
             Monitor.Pulse(_gate);
@@ -47,6 +50,7 @@ internal sealed class LatestAnalysis<TInput, TOutput> : IDisposable where TOutpu
         lock (_gate)
         {
             ++_id;
+            _allowedPrevious = 0;
             _pending = null;
             Volatile.Write(ref _ready, null);
         }
@@ -69,7 +73,7 @@ internal sealed class LatestAnalysis<TInput, TOutput> : IDisposable where TOutpu
                 var scores = _predict(request.Data);
                 _loaded = true;
                 lock (_gate)
-                    if (!_stopped && request.Id == _id)
+                    if (!_stopped && (request.Id == _id || request.Id == _allowedPrevious))
                         Volatile.Write(ref _ready, new Result(request.Id, scores));
                 // Пока поток спит, ему не нужен предыдущий текст.
                 request = null!;

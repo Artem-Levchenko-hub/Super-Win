@@ -1,24 +1,46 @@
 using System.IO;
+using System.Security.Cryptography;
 using static PravVyd.Infrastructure.BertEncoder;
 
 namespace PravVyd.Infrastructure;
 
 internal readonly record struct MarkScores(float Comma, float Dash, float Colon, float Question, float Period,
-    float Exclamation, float Plain, float InitialCapital = 0);
+    float Exclamation, float Plain, float InitialCapital = 0, float Boundary = 0);
 
-/// <summary>RUPunct_small. Одна оценка для каждой границы слов, включая конец фразы.</summary>
+/// <summary>RUPunct. Одна оценка для каждой границы слов, включая конец фразы.</summary>
 internal sealed class PunctuationModel
 {
     private const int Max = 64;
-    private readonly BertEncoder _encoder;
+    private readonly IPunctuationEncoder _encoder;
     private readonly Dense _classifier;
+    private readonly SentenceProfile? _profile;
+    internal bool Calibrated => _profile != null;
 
-    public PunctuationModel()
+    public PunctuationModel(string? folder = null, bool large = false)
     {
-        using var reader = Open("ru-punct.pvb");
-        _encoder = new BertEncoder(reader, 0x31505650, 806390, 51808, Max);
-        _classifier = Linear(reader, Width, 33);
+        using var reader = large ? OpenWide(folder!) : Open("ru-punct.pvb");
+        _encoder = large ? new WideEncoder(reader) : new BertEncoder(reader, 0x31505650, 806390, 51808, Max);
+        _classifier = Linear(reader, large ? WideEncoder.Size : Width, 33);
         if (reader.BaseStream.ReadByte() != -1) throw new InvalidDataException("Размер модели пунктуации");
+        _profile = SentenceProfile.Load(folder, large);
+    }
+
+    private static BinaryReader OpenWide(string folder)
+    {
+        const string hash = "6B789A7FC14073AAA11CDB3E502E7D01956D855E5572C1EE4E8C362CC47042E9";
+        var file = File.OpenRead(Path.Combine(folder, SentenceProfile.WideName));
+        try
+        {
+            if (file.Length != 155905459 || Convert.ToHexString(SHA256.HashData(file)) != hash)
+                throw new InvalidDataException("Файл дополнительной модели повреждён");
+            file.Position = 0;
+            return new BinaryReader(file);
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
     }
 
     public MarkScores[] Predict(string phrase, int limit = Max)
@@ -64,28 +86,30 @@ internal sealed class PunctuationModel
         for (int i = 0; i < parts.Length; i++)
         {
             if (start[i] < offset) continue;
-            var marks = Classify(1 + start[i] - offset);
+            bool single = parts[i].AsSpan().TrimEnd(",.:!?;".AsSpan()).Length == 1;
+            var marks = Classify(1 + start[i] - offset, single);
             // Для «кто-то» знак относится к «то», а заглавная к «кто».
             if (first[i] != start[i])
-                marks = marks with { InitialCapital = first[i] < offset ? 0 : Classify(1 + first[i] - offset).InitialCapital };
+                marks = marks with { InitialCapital = first[i] < offset ? 0 : Classify(1 + first[i] - offset, false).InitialCapital };
             result[i] = marks;
         }
+        _profile?.Apply(_encoder, result, start, offset);
         return result;
     }
 
-    private MarkScores Classify(int token)
+    private MarkScores Classify(int token, bool single)
     {
         Span<float> scores = stackalloc float[33];
         Project(_encoder.Output(token), _classifier, scores);
         float max = float.NegativeInfinity, total = 0;
         foreach (float value in scores) max = Math.Max(max, value);
         for (int j = 0; j < scores.Length; j++) total += scores[j] = MathF.Exp(scores[j] - max);
-        // Первый класс каждой тройки — заглавная первая буква. Сохраняем
-        // оценку до суммирования, без повторного запуска модели.
+        // «Я», «У» и «В» часто попадают в третий класс тройки (слово
+        // целиком прописными). Для одной буквы он равнозначен первому.
         float capital = 0;
         for (int j = 0; j < scores.Length; j += 3)
         {
-            capital += scores[j];
+            capital += scores[j] + (single ? scores[j + 2] : 0);
             scores[j] = (scores[j] + scores[j + 1] + scores[j + 2]) / total;
         }
         return new(scores[3], scores[9], scores[15], scores[6] + scores[24], scores[0],

@@ -68,6 +68,20 @@ public static class InputSimulator
         return sent >= inputs.Length - 1;
     }
 
+    // После проверки каретки в конце поля возвращаем только изменившийся
+    // хвост. В режиме Insert ввод знака перед оставшимися буквами затёр бы
+    // пробел и сдвинул бы следующую правку на один символ.
+    internal static bool TrySentence(WritingEdit edit, bool afterSpace, bool titleFirst)
+    {
+        int offset = edit.Start;
+        if (!edit.Live || !edit.SentenceStart(offset) && !edit.SentenceMark(offset)) return false;
+        int start = titleFirst ? 0 : offset;
+        int suffix = edit.Before.Length - start;
+        if (suffix is < 2 or > WritingEdit.MaxLiveSuffix) return false;
+        string text = titleFirst ? char.ToUpperInvariant(edit.After[0]) + edit.After[1..] : edit.After[offset..];
+        return TryReplaceWord(text, suffix + (afterSpace ? 1 : 0));
+    }
+
     // В полях с маской и браузерах лимит может быть недоступен. Не удаляем хвост,
     // чтобы отказ редактора принять ещё один символ не уничтожал уже набранные буквы.
     internal static bool TryInsertions(WritingEdit edit, int offset, bool appendSpace)
