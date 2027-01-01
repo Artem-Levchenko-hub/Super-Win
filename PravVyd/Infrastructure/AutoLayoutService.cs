@@ -28,6 +28,10 @@ public sealed class AutoLayoutService : IDisposable
     private PendingSpace? _pendingSpace;
     private int? _checkOnRelease;
     private long _lastTyped;
+    private readonly TypingRhythm _rhythm = new();
+    private readonly PunctuationFeedback _feedback = new();
+    private Task _confirming = Task.CompletedTask;
+    private (MarkSample Sample, InputTarget Target, long At)? _undo;
     private DispatcherTimer _expiry = null!;
     private readonly TextInputGuard _guard = new();
     private readonly List<int[]> _overtype = new();
@@ -36,6 +40,7 @@ public sealed class AutoLayoutService : IDisposable
     private int _revision;
     private int _inputRevision;
     private InputTarget _target;
+    private IntPtr _requestedLayout;
     private uint? _start;
     private uint? _afterReplacement;
     private uint? _continuation;
@@ -87,7 +92,11 @@ public sealed class AutoLayoutService : IDisposable
         {
             var dispatcher = Dispatcher.CurrentDispatcher;
             _expiry = new DispatcherTimer { Interval = TimeSpan.FromSeconds(12) };
-            _expiry.Tick += (_, _) => ClearPhrase(keepLiteral: true);
+            _expiry.Tick += (_, _) =>
+            {
+                _undo = null;
+                ClearPhrase(keepLiteral: true);
+            };
             _hook = NativeMethods.SetWindowsHookEx(
                 NativeMethods.WH_KEYBOARD_LL, _proc, NativeMethods.GetModuleHandle(null), 0);
             ready.SetResult(dispatcher);
@@ -133,18 +142,24 @@ public sealed class AutoLayoutService : IDisposable
                                 Writing.OnSpaceReleased(field, AcceptsCapitals(field)) is { } edit)
                                 CompleteSpace(new PendingSpace(edit, field, _target, current));
                         }
+                        ConfirmFeedback();
                     }
                     return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
                 }
                 // Отменяем ожидающую ручную вставку при новом вводе, в том числе при снятии выделения.
                 if (!injected)
                     Interlocked.Increment(ref _inputRevision);
-                if (!Enabled || injected || (int)wParam == NativeMethods.WM_SYSKEYDOWN)
+                var vk = Marshal.ReadInt32(lParam);
+                if (!injected && _undo != null) CheckUndo(vk);
+                if (!Enabled || injected || (int)wParam == NativeMethods.WM_SYSKEYDOWN && !IsLayoutModifier(vk))
                 {
                     if (Marshal.ReadIntPtr(lParam, 16) != InputSimulator.ReplacementTag)
+                    {
+                        _undo = null;
                         Reset();
+                    }
                 }
-                else if (OnKeyDown(Marshal.ReadInt32(lParam), Held(NativeMethods.VK_SHIFT),
+                else if (OnKeyDown(vk, Held(NativeMethods.VK_SHIFT),
                              (NativeMethods.GetKeyState(NativeMethods.VK_CAPITAL) & 1) != 0))
                     return new IntPtr(1);
             }
@@ -156,8 +171,46 @@ public sealed class AutoLayoutService : IDisposable
         return NativeMethods.CallNextHookEx(_hook, nCode, wParam, lParam);
     }
 
+    private bool CanLearnMarks => Enabled && Writing.LiveSentences && Writing.Mode == WritingMode.Extended;
+
+    private void RememberUndo(WritingEdit edit, int[] field, InputTarget target)
+    {
+        _undo = CanLearnMarks && _learningSession is int session && Learning?.Session == session &&
+            MarkSample.Undo(edit, field, session, InputRevision) is { } sample
+            ? (sample, target, Environment.TickCount64) : null;
+    }
+
+    private void CheckUndo(int vk)
+    {
+        if (_undo is not { } undo || vk is NativeMethods.VK_CONTROL or 0xA2 or 0xA3) return;
+        _undo = null;
+        if (vk != 'Z' || !Held(NativeMethods.VK_CONTROL) || Held(NativeMethods.VK_SHIFT) ||
+            Held(NativeMethods.VK_MENU) || Held(NativeMethods.VK_LWIN) || Held(NativeMethods.VK_RWIN) ||
+            Environment.TickCount64 - undo.At > 4000 || InputRevision != undo.Sample.Revision + 2 ||
+            undo.Target != InputTarget.Current(Volatile.Read(ref _revision))) return;
+        // Не перехватываем отмену и не отправляем клавиш. Редактор сам
+        // решает, что отменить. Проверяем его результат позднее, один раз.
+        ConfirmFeedback(undo.Sample with { Revision = InputRevision });
+    }
+
+    private void ConfirmFeedback(MarkSample? restored = null)
+    {
+        var sample = restored ?? _feedback.Take(InputRevision);
+        if (sample == null || !_confirming.IsCompleted || !CanLearnMarks || Learning?.Session != sample.Session) return;
+        // Задержка провайдера UIA не задерживает следующую клавишу. Если
+        // проверка уже идёт или человек продолжил печатать, пропускаем пример.
+        _confirming = Task.Run(async () =>
+        {
+            if (restored != null) await Task.Delay(65).ConfigureAwait(false);
+            if (sample.Revision == InputRevision && CanLearnMarks && Learning.Session == sample.Session &&
+                TextInputGuard.ConfirmMark(sample) && sample.Revision == InputRevision && CanLearnMarks)
+                Learning.ObserveMark(sample.Previous, sample.Last, sample.Next, sample.Mark, sample.Session);
+        });
+    }
+
     private void ClearPhrase(bool keepLiteral = false)
     {
+        _feedback.Clear();
         _phrase.Reset();
         Writing.Clear(keepLiteral);
         _expiry.Stop();
@@ -172,9 +225,11 @@ public sealed class AutoLayoutService : IDisposable
     private void Reset()
     {
         _word.Reset();
+        _rhythm.Reset();
         ClearPhrase();
         _lastSpace = 0;
         _afterReplacement = null;
+        _requestedLayout = IntPtr.Zero;
         _start = null;
         _learningSession = null;
     }
@@ -206,11 +261,21 @@ public sealed class AutoLayoutService : IDisposable
             or NativeMethods.VK_CAPITAL)
             return false;
 
+        // Alt+Shift, Ctrl+Shift и Win+Space не вводят символ. Остальные
+        // сочетания отменят слово при нажатии немодификатора.
+        if (IsLayoutModifier(vk) && !_word.IsEmpty) return false;
+        bool control = Held(NativeMethods.VK_CONTROL), alt = Held(NativeMethods.VK_MENU);
+        bool win = Held(NativeMethods.VK_LWIN) || Held(NativeMethods.VK_RWIN);
+        if (vk == NativeMethods.VK_SPACE && win && !control && !alt)
+        {
+            _lastSpace = 0;
+            return false;
+        }
+
         // В режиме замены запятая может затереть пробел. У UIA нет общего
         // признака этого режима. Учитываем обычный Insert, но не Shift+Insert и Ctrl+Insert.
         const int insertKey = 0x2D;
-        if (vk == insertKey && !shift && !Held(NativeMethods.VK_CONTROL) && !Held(NativeMethods.VK_MENU)
-            && !Held(NativeMethods.VK_LWIN) && !Held(NativeMethods.VK_RWIN))
+        if (vk == insertKey && !shift && !control && !alt && !win)
         {
             // Несколько полей WPF или браузера могут делить одно окно HWND.
             var before = InputTarget.Current(Volatile.Read(ref _revision));
@@ -226,8 +291,7 @@ public sealed class AutoLayoutService : IDisposable
             return false;
         }
 
-        if (Held(NativeMethods.VK_CONTROL) || Held(NativeMethods.VK_MENU)
-            || Held(NativeMethods.VK_LWIN) || Held(NativeMethods.VK_RWIN)
+        if (control || alt || win
             || (shift && vk == NativeMethods.VK_SPACE)
             || vk is not (NativeMethods.VK_BACK or NativeMethods.VK_SPACE
                 or >= 0x30 and <= 0x5A or >= 0x60 and <= 0x6F or >= 0xBA and <= 0xE2))
@@ -239,18 +303,27 @@ public sealed class AutoLayoutService : IDisposable
         var target = InputTarget.Current(Volatile.Read(ref _revision));
         if (target != _target)
         {
-            Reset();
+            bool sameEditor = target.SameEditor(_target);
+            if (sameEditor && !_word.IsEmpty && Language(target.Layout) != Language(_target.Layout))
+            {
+                _word.MarkLayoutChange();
+                _learningSession = null;
+                ClearPhrase(keepLiteral: true);
+            }
+            else if (!sameEditor || target.Layout != _requestedLayout)
+                Reset();
             if (target.Window != _target.Window || target.Focus != _target.Focus) _caseField = null;
             _target = target;
         }
+        _requestedLayout = IntPtr.Zero;
         if (target == default || target.Window == Volatile.Read(ref _reviewWindow))
             return false;
 
         long now = Environment.TickCount64;
         bool paused = _lastTyped != 0 && now - _lastTyped >= 120;
-        bool pauseBetweenWords = previousSpace > 0 && now - previousSpace >= 300;
+        bool pauseBetweenWords = _rhythm.IsPause(previousSpace, now);
         _lastTyped = now;
-        if (paused && vk != NativeMethods.VK_BACK && Language(target.Layout) == Russian &&
+        if (paused && !_word.LayoutChanged && vk != NativeMethods.VK_BACK && Language(target.Layout) == Russian &&
             !AcceptsCapitals(_guard.ReadyField) && Writing.Mode != WritingMode.Off)
             ConfirmCaseAfterPause();
         var pending = _afterReplacement;
@@ -269,6 +342,8 @@ public sealed class AutoLayoutService : IDisposable
             return TryCorrect(target);
         else
         {
+            if (Language(target.Layout) == Russian && vk is >= 0x41 and <= 0x5A)
+                _rhythm.Letter(now, _word.IsEmpty);
             if (_word.IsEmpty)
             {
                 _learningSession = Learning?.Session;
@@ -285,10 +360,10 @@ public sealed class AutoLayoutService : IDisposable
                 if (pauseBetweenWords) Writing.NotePause();
                 _guard.Prepare(_lateCapital ?? Writing.ConnectorCheck ?? _example?.Origin);
             }
-            _word.Append(vk, shift, caps);
-            if (Writing.NeedsPreview)
+            bool russian = Language(target.Layout) == Russian;
+            _word.Append(vk, shift, caps, russian);
+            if (!_word.LayoutChanged && Writing.NeedsPreview)
             {
-                var russian = Language(target.Layout) == Russian;
                 Writing.Preview(_word.Original(russian), russian, _guard.ReadyField);
             }
         }
@@ -353,7 +428,7 @@ public sealed class AutoLayoutService : IDisposable
             !InputSimulator.TryLetter(stroke.Upper)) return false;
         _caseField = field;
         _example = null;
-        _word.Append(vk, shift: true, caps: false);
+        _word.Append(vk, shift: true, caps: false, russian: true);
         return true;
     }
 
@@ -389,6 +464,8 @@ public sealed class AutoLayoutService : IDisposable
         }
         _lastSpace = Environment.TickCount64;
         _spaceReleased = false;
+        if (_word.LayoutChanged) return TryCorrectMixed(target);
+
         var direct = _word.Suggest(russian);
         var original = _word.Original(russian);
         if (original == null && Writing.InLiteral) Writing.LiteralSpace(_word.Length);
@@ -402,6 +479,7 @@ public sealed class AutoLayoutService : IDisposable
 
         if (Writing.InLiteral)
         {
+            _feedback.Clear();
             Writing.Remember(original, russian, _guard.ReadyField);
             _continuation = _start + (uint)original.Length + 1;
             if (Writing.HasContext) _expiry.Start();
@@ -435,9 +513,16 @@ public sealed class AutoLayoutService : IDisposable
             direct is null && alternative is null && _phrase.Prefix.Length == 0
             ? Writing.CapitalOnSpace(original) : null;
         edit ??= retry;
-        if (!target.IsEdit && edit is { Live: true } pending && pending.After.Length > pending.Before.Length)
+        if (russian && edit is null && direct is null && alternative is null && CanLearnMarks &&
+            _phrase.Prefix.Length == 0 && _deferred is null)
+            _feedback.Typed(original, wordField, _learningSession, InputRevision);
+        else
+            _feedback.Clear();
+        if (!target.IsEdit && edit is { Live: true } pending &&
+            (pending.After.Length > pending.Before.Length || pending.RevisesComma(pending.Start)))
         {
-            if (pending.After.Length == pending.Before.Length + 1 && wordField != null && pending.IsSafeLiveEdit)
+            if ((pending.After.Length == pending.Before.Length + 1 || pending.RevisesComma(pending.Start)) &&
+                wordField != null && pending.IsSafeLiveEdit)
             {
                 _pendingSpace = new PendingSpace(pending, wordField, target, InputRevision);
                 _expiry.Start();
@@ -500,7 +585,7 @@ public sealed class AutoLayoutService : IDisposable
         if (edit is { } correction)
         {
             if (match.PrefixMatches && (prefix.Length == 0 || match.Field.AsSpan().SequenceEqual(priorField)))
-                return ApplyWriting(target, correction, match.Field, match.LeftToRight, original.Length, russian);
+                return ApplyWriting(target, correction, match.Field, match.LeftToRight, match.Wpf, original.Length, russian);
             ClearPhrase();
             if (direct is null) return false;
         }
@@ -525,16 +610,60 @@ public sealed class AutoLayoutService : IDisposable
             || !InputSimulator.TryReplaceWord(replacement))
             return false;
 
-        // У следующего слова каретка ещё может находиться внутри предыдущей замены.
-        // Переносим ожидаемую позицию только в то же поле с запрошенной раскладкой.
-        // На следующем пробеле обязательно сверим её с фактической позицией.
-        _target = target with { Layout = layout };
+        // Windows может применить запрос после первых клавиш следующего слова.
+        // Храним фактическую раскладку и отдельно ожидаемый переход.
         // _start — начало последнего слова, длина уже набранного префикса не меняется.
         _afterReplacement = target.IsEdit ? _start + (uint)original.Length + 1 : null;
-        NativeMethods.PostMessage(target.Focus, NativeMethods.WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, layout);
+        if (NativeMethods.PostMessage(target.Focus, NativeMethods.WM_INPUTLANGCHANGEREQUEST, IntPtr.Zero, layout))
+            _requestedLayout = layout;
         _continuation = _afterReplacement;
         Writing.Remember(replacement, !russian, match.Field, restart: true);
         if (Writing.HasContext) _expiry.Start();
+        return true;
+    }
+
+    // У обычного EDIT нет атрибута TextFlowDirections. Проверяем стили окна.
+    private static bool CanNavigate(InputTarget target, bool? leftToRight)
+    {
+        const int rtlReading = 0x2000, rtlLayout = 0x400000;
+        return (leftToRight ?? target.IsEdit) && (!target.IsEdit ||
+            (NativeMethods.GetWindowLong(target.Focus, NativeMethods.GWL_EXSTYLE) & (rtlReading | rtlLayout)) == 0);
+    }
+
+    private bool TryCorrectMixed(InputTarget target)
+    {
+        bool literal = Writing.InLiteral;
+        var edit = literal ? null : _word.SuggestMixed();
+        int typed = _word.Length;
+        _word.Reset();
+        ClearPhrase(keepLiteral: literal);
+        if (literal)
+        {
+            Writing.LiteralSpace(typed);
+            _expiry.Start();
+        }
+        if (edit is not { } correction || target.IsEdit && (_start is null ||
+            !NativeMethods.CanApplyWriting(target.Focus, growth: 1, appendSpace: false))) return false;
+
+        int revision = InputRevision;
+        var match = _guard.Verify(correction.Original, true, "", null, out _, TextInputGuard.Purpose.MixedWord);
+        // Оба написания равной длины. При отказе фильтра остаётся
+        // исходная буква. Не удаляем всё слово и не вводим его заново.
+        var editWord = new WritingEdit(correction.Original, correction.Corrected);
+        if (!match.PrefixMatches || match.Field is not { } field || !CanNavigate(target, match.LeftToRight) ||
+            _overtype.Exists(id => field.AsSpan().SequenceEqual(id)) ||
+            target.IsEdit && (!NativeMethods.TryGetSelection(target.Focus, out var start, out var end) ||
+                start != end || start != _start + typed) ||
+            !Enabled || InputRevision != revision || target != InputTarget.Current(Volatile.Read(ref _revision)) ||
+            !InputSimulator.TrySubstitutions(editWord, correction.Offset))
+            return false;
+
+        _afterReplacement = _continuation = target.IsEdit ? _start + (uint)typed + 1 : null;
+        if (correction.Russian == (Language(target.Layout) == Russian))
+        {
+            Writing.Remember(correction.Corrected, correction.Russian, field, restart: true);
+            if (Writing.HasContext) _expiry.Start();
+        }
         return true;
     }
 
@@ -550,24 +679,41 @@ public sealed class AutoLayoutService : IDisposable
             field.AsSpan().SequenceEqual(Writing.Field) && !_overtype.Exists(id => field.AsSpan().SequenceEqual(id));
         if (valid)
         {
-            bool checkEditor = Writing.CapitalizeAfterStop && !AcceptsCapitals(field) && edit.SentenceMark(edit.Start);
+            bool revise = edit.RevisesComma(edit.Start);
+            bool checkEditor = Writing.CapitalizeAfterStop && !AcceptsCapitals(field) &&
+                (edit.SentenceMark(edit.Start) || revise);
             var result = _guard.Verify(" ", true, edit.Before, field, out _,
                 checkEditor ? TextInputGuard.Purpose.AfterSentence : TextInputGuard.Purpose.AfterSpace);
             if (result.PrefixMatches && result.LeftToRight == true && field.AsSpan().SequenceEqual(result.Field) &&
                 InputRevision == revision && Enabled && Writing.LiveSentences && Writing.Mode == WritingMode.Extended &&
-                (!edit.SentenceStart(edit.Start) || Writing.CapitalizeAfterStop && AcceptsCapitals(field)) &&
+                ((!edit.SentenceStart(edit.Start) && !(revise && edit.Before[edit.Start + 2] != edit.After[edit.Start + 2])) ||
+                    Writing.CapitalizeAfterStop && AcceptsCapitals(field)) &&
                 target == InputTarget.Current(Volatile.Read(ref _revision)))
             {
                 bool clipped = Writing.Clipped;
                 int offset = edit.Start;
                 if (result.MessageEditor) edit = Writing.TitleInEditor(edit);
                 bool sentence = edit.SentenceMark(offset) || edit.SentenceStart(offset);
+                bool comma = edit.InsertsComma(offset);
                 bool first = sentence && result.FromStart && (result.MessageEditor || AcceptsCapitals(field)) && CanTitleFirst(edit);
                 ClearPhrase();
-                if (sentence ? InputSimulator.TrySentence(edit, afterSpace: true, first, result.Wpf) :
+                // UI Automation у WPF не сообщает ни исходный режим Insert,
+                // ни маску запятых. Предпочтение всё ещё блокирует точку,
+                // но не даёт права сдвигать буквы в таком поле.
+                if (comma && result.Wpf)
+                {
+                    Writing.Remember(edit.Before, true, field, restart: true, clipped: clipped);
+                    if (Writing.HasContext) _expiry.Start();
+                    return;
+                }
+                if (revise ? InputSimulator.TrySubstitutions(edit, offset, afterSpace: true) :
+                    sentence ? InputSimulator.TrySentence(edit, afterSpace: true, first, result.Wpf) :
+                    comma ?
+                        InputSimulator.TryInsertions(new WritingEdit(edit.Before + " ", edit.After + " "), offset, appendSpace: false, wpf: result.Wpf) :
                     InputSimulator.TryReplaceWord(edit.After[offset..], edit.Before.Length - offset + 1))
                 {
-                    Writing.Applied(edit.After, true, field, clipped);
+                    RememberUndo(edit, field, target);
+                    Writing.Applied(edit.After, true, field, clipped, before: edit.Before);
                     if (Writing.HasContext) _expiry.Start();
                 }
                 return;
@@ -596,10 +742,10 @@ public sealed class AutoLayoutService : IDisposable
             ClearPhrase();
             return false;
         }
-        return ApplyWriting(target, edit, match.Field, match.LeftToRight, 0, russian: true, finish: true);
+        return ApplyWriting(target, edit, match.Field, match.LeftToRight, match.Wpf, 0, russian: true, finish: true);
     }
 
-    private bool ApplyWriting(InputTarget target, WritingEdit edit, int[] field, bool? leftToRight,
+    private bool ApplyWriting(InputTarget target, WritingEdit edit, int[] field, bool? leftToRight, bool wpf,
         int typed, bool russian, bool finish = false)
     {
         int offset = edit.Start;
@@ -625,11 +771,10 @@ public sealed class AutoLayoutService : IDisposable
             return false;
 
         bool capitals = !finish && edit.CapitalsOnly(offset);
-        if (capitals && !AcceptsCapitals(field)) return false;
-        // У обычного EDIT нет атрибута TextFlowDirections. Проверяем стили окна.
-        const int rtlReading = 0x2000, rtlLayout = 0x400000;
-        bool arrows = (leftToRight ?? target.IsEdit) && (!target.IsEdit ||
-            (NativeMethods.GetWindowLong(target.Focus, NativeMethods.GWL_EXSTYLE) & (rtlReading | rtlLayout)) == 0);
+        bool revise = edit.RevisesComma(offset);
+        if (capitals && !AcceptsCapitals(field) || revise && edit.Before[offset + 2] != edit.After[offset + 2] &&
+            (!Writing.CapitalizeAfterStop || !AcceptsCapitals(field))) return false;
+        bool arrows = CanNavigate(target, leftToRight);
         if (!arrows && (insert || capitals || edit.Live) ||
             (insert || edit.Live) && _overtype.Exists(id => field.AsSpan().SequenceEqual(id)))
             return false;
@@ -641,23 +786,27 @@ public sealed class AutoLayoutService : IDisposable
             ? InputSimulator.TrySentence(edit, afterSpace: false, titleFirst)
             : edit.Live && growth > 0 && target.IsEdit
             ? InputSimulator.TryReplaceWord(edit.After[offset..], edit.Before.Length - offset)
-            : capitals
+            : capitals || revise
             ? InputSimulator.TrySubstitutions(edit, offset)
             : insert
-            ? InputSimulator.TryInsertions(edit, offset, appendSpace: !finish)
+            ? InputSimulator.TryInsertions(edit, offset, appendSpace: !finish, wpf: wpf)
             : InputSimulator.TryReplaceFragment(edit, offset, finish, arrows);
         if (!sent)
             return false;
 
         _afterReplacement = target.IsEdit && caret is { } at ? (uint)((long)at + growth) : null;
         _continuation = _afterReplacement;
-        Writing.Applied(edit.After, russian, field, clipped, finish);
+        if (!finish && russian) RememberUndo(edit, field, target);
+        Writing.Applied(edit.After, russian, field, clipped, finish, edit.Before);
         _example = example;
         if (Writing.HasContext) _expiry.Start();
         return true;
     }
 
     private static bool Held(int key) => NativeMethods.GetAsyncKeyState(key) < 0;
+
+    private static bool IsLayoutModifier(int key) => key is NativeMethods.VK_SHIFT or NativeMethods.VK_CONTROL or
+        NativeMethods.VK_MENU or NativeMethods.VK_LWIN or NativeMethods.VK_RWIN or >= 0xA0 and <= 0xA5;
 
     private static int Language(IntPtr layout) => (int)(layout.ToInt64() & 0x3FF);
 
@@ -671,8 +820,11 @@ public sealed class AutoLayoutService : IDisposable
         return hkl != IntPtr.Zero;
     }
 
-    private readonly record struct InputTarget(IntPtr Window, IntPtr Focus, IntPtr Layout, int Revision, bool IsEdit)
+    internal readonly record struct InputTarget(IntPtr Window, IntPtr Focus, IntPtr Layout, int Revision, bool IsEdit)
     {
+        public bool SameEditor(InputTarget other) => Window != IntPtr.Zero && Window == other.Window &&
+            Focus == other.Focus && Revision == other.Revision && IsEdit == other.IsEdit;
+
         public static InputTarget Current(int revision)
         {
             if (!NativeMethods.TryGetForegroundInfo(out var info) || info.hwndMenuOwner != IntPtr.Zero

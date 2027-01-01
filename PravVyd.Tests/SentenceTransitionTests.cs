@@ -241,6 +241,15 @@ internal static class SentenceTransitionTests
             "длинный ввод обрезается по числу токенов");
         expect(model.Predict("привет как дела я уже дома").SequenceEqual(hello),
             "короткий ввод не зависит от буферов предыдущей фразы");
+        if (File.Exists(Path.Combine(folder, ContextualReadout.FileName)))
+        {
+            var small = new PunctuationModel(folder);
+            var quick = small.Predict("привет как дела я уже дома");
+            expect(model.Contextual && small.Contextual, "загрузка контекстного профиля обеих моделей");
+            expect(hello[2].ContextBreak is > 0 and < 1 && hello[2].ContextQuestion is > 0 and < 1 &&
+                quick[2].ContextBreak is > 0 and < 1 && quick[2].ContextComma is > 0 and < 1,
+                "контекст фразы учитывает смену мысли, вопрос и запятую");
+        }
         if (File.Exists(Path.Combine(folder, SentenceProfile.FileName)))
             expect(model.Calibrated && new PunctuationModel(folder).Calibrated && hello[2].Boundary is > 0 and < 1,
                 "обе модели используют числовой профиль текущего пользователя");

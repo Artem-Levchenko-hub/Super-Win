@@ -164,12 +164,12 @@ public sealed class TrayIcon : IDisposable
     private ToolStripMenuItem CreateLearningMenu(LearnedWords learning)
     {
         var menu = new ToolStripMenuItem("Личный словарь");
-        var toggle = new ToolStripMenuItem("Учиться при наборе и ручных исправлениях")
+        var toggle = new ToolStripMenuItem("Учиться на словах и знаках препинания")
         {
             CheckOnClick = true, Checked = learning.Enabled,
         };
         var status = new ToolStripMenuItem { Enabled = false };
-        var forget = new ToolStripMenuItem("Забыть выученные слова…");
+        var forget = new ToolStripMenuItem("Забыть выученные слова и знаки…");
         menu.DropDownItems.Add(toggle);
         menu.DropDownItems.Add(status);
         menu.DropDownItems.Add(new ToolStripSeparator());
@@ -177,7 +177,7 @@ public sealed class TrayIcon : IDisposable
         menu.DropDownOpening += (_, _) =>
         {
             var info = learning.Status;
-            status.Text = info.Error ? "Не удалось прочитать или сохранить словарь" : $"Выучено слов · {info.Learned}";
+            status.Text = info.Error ? "Не удалось прочитать или сохранить словарь" : $"Слов · {info.Learned}   Правил пунктуации · {learning.PunctuationCount}";
             if (!info.Error && learning.Enabled && (!_autoLayout.Enabled || !_autoLayout.IsAvailable))
                 status.Text += " · обучение только по Ctrl+Alt+R";
             forget.Enabled = info.HasData;
@@ -202,14 +202,14 @@ public sealed class TrayIcon : IDisposable
         };
         forget.Click += (_, _) =>
         {
-            if (MessageBox.Show("Забыть выученные слова и счётчики повторений? Слова из personal-words.txt сохранятся.",
+            if (MessageBox.Show("Забыть выученные слова, правила пунктуации и счётчики повторений? Слова из personal-words.txt сохранятся.",
                 "Личный словарь", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
                 MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
             try
             {
                 learning.Forget();
-                Notify("Выученные слова и счётчики удалены.");
+                Notify("Выученные слова, знаки и счётчики удалены.");
             }
             catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
             {

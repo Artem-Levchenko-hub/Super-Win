@@ -19,6 +19,20 @@ internal readonly record struct WritingEdit(string Before, string After)
         char.IsLower(Before[offset + 1]) && After[offset + 2] == char.ToUpperInvariant(Before[offset + 1]) &&
         Before.AsSpan(offset + 2).SequenceEqual(After.AsSpan(offset + 3));
 
+    internal bool InsertsComma(int offset) =>
+        offset > 0 && offset + 1 < Before.Length && After.Length == Before.Length + 1 &&
+        Before[offset] == ' ' && After[offset] == ',' &&
+        Before.AsSpan(offset).SequenceEqual(After.AsSpan(offset + 1));
+
+    internal bool RevisesComma(int offset) =>
+        Live && offset > 0 && offset + 2 < Before.Length && After.Length == Before.Length &&
+        Before[offset] == ',' && Before[offset + 1] == ' ' && char.IsLetter(Before[offset + 2]) &&
+        After[offset] is '.' or '?' or '!' && After[offset + 1] == ' ' &&
+        (After[offset + 2] == Before[offset + 2] ||
+            After[offset + 2] == char.ToUpperInvariant(Before[offset + 2])) &&
+        Before.AsSpan(0, offset).SequenceEqual(After.AsSpan(0, offset)) &&
+        Before.AsSpan(offset + 3).SequenceEqual(After.AsSpan(offset + 3));
+
     internal bool IsSafeLiveEdit
     {
         get
@@ -139,6 +153,7 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     internal volatile bool CapitalizeAfterStop;
     internal volatile bool LiveSentences;
     private int _pauseAt = -1;
+    private int _automaticComma = -1;
     internal void NotePause()
     {
         if (LiveSentences && Mode == WritingMode.Extended && _russian && _connector == null && _text.Length > 0)
@@ -167,7 +182,7 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     {
         bool retain = keepLiteral && InLiteral;
         _text = _next = "";
-        _pauseAt = -1;
+        _pauseAt = _automaticComma = -1;
         if (!keepLiteral) _literal.Reset();
         _afterStop = null;
         _connector = null;
@@ -254,6 +269,8 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         while ((_text.Length > maxChars || _text.Count(c => c == ' ') >= maxWords) && _text.IndexOf(' ') is >= 0 and var space)
         {
             _text = _text[(space + 1)..];
+            _pauseAt = _pauseAt > space ? _pauseAt - space - 1 : -1;
+            _automaticComma = _automaticComma > space ? _automaticComma - space - 1 : -1;
             _clipped = true;
         }
 
@@ -312,11 +329,19 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     {
         int offset = edit.Start;
         if (!CapitalizeAfterStop || !LiveSentences || Mode != WritingMode.Extended ||
-            !edit.Live || !edit.SentenceMark(offset)) return edit;
+            !edit.Live || !edit.SentenceMark(offset) && !edit.RevisesComma(offset)) return edit;
         int at = offset + 2;
         if (edit.After[at] is not (>= 'а' and <= 'я' or 'ё')) return edit;
         var title = edit with { After = edit.After[..at] + char.ToUpperInvariant(edit.After[at]) + edit.After[(at + 1)..] };
         return title.ChangesPersonal(dictionary) ? edit : title;
+    }
+
+    private bool DeclinedBoundary(WritingEdit edit)
+    {
+        if (!LiveSentences || Mode != WritingMode.Extended || dictionary.Learning is not { } learning ||
+            learning.Session is not int session || Field is not { } field) return false;
+        return MarkSample.Undo(edit, field, session, 0) is { } sample &&
+            learning.PreferredMark(sample.Previous, sample.Last, sample.Next) is ' ' or ',';
     }
 
     public WritingEdit? Plan(string original, bool russian, string? direct, int[]? field, bool places = true,
@@ -348,7 +373,7 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
             // В незнакомом поле можно вставить знак без замены букв.
             var deep = _sentences?.Read(prefix + bare) ?? [];
             var split = RussianSentences.Boundary(before, scores, _clipped,
-                CapitalizeAfterStop && places, _pauseAt, deep);
+                CapitalizeAfterStop && places, _pauseAt, deep, dictionary.Learning, _automaticComma);
             var improved = split ?? RussianSentences.Connect(before, _clipped, _pauseAt) ??
                 RussianFluency.Correct(before, _clipped);
             if (improved != null)
@@ -371,12 +396,20 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
                 if (edit.IsSafeLiveEdit && !edit.ChangesPersonal(dictionary))
                     return edit;
             }
+            if (scores.Length > 0 && deep.Length > 0)
+                scores = PunctuationContext.Commas(scores, deep, before);
         }
         if (same && russian && mode == WritingMode.Extended &&
             RussianPunctuation.BeforeNewSentence(_text, bare, scores, _clipped) is char mark)
-            return new WritingEdit(before, _text + mark + " " + original);
+        {
+            var immediate = new WritingEdit(before, _text + mark + " " + original);
+            if (!DeclinedBoundary(immediate)) return immediate;
+        }
         if (RussianPunctuation.DelayedBoundary(before, scores, _clipped) is { } boundary)
-            return new WritingEdit(before, before.Insert(boundary.Offset, boundary.Mark.ToString()));
+        {
+            var delayed = new WritingEdit(before, before.Insert(boundary.Offset, boundary.Mark.ToString()));
+            if (!DeclinedBoundary(delayed)) return delayed;
+        }
         if (russian && RussianWritingRules.Correct(before, mode == WritingMode.Extended, scores, same && _clipped,
             pending: true, places: places) is { } corrected
             && corrected != before)
@@ -422,7 +455,8 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         var marks = _marks.Read(_text);
         var deep = _sentences?.Read(_text) ?? [];
         if (marks.Length == 0 && deep.Length == 0) return null;
-        string? after = RussianSentences.Boundary(_text, marks, _clipped, CapitalizeAfterStop && capitals, _pauseAt, deep);
+        string? after = RussianSentences.Boundary(_text, marks, _clipped, CapitalizeAfterStop && capitals,
+            _pauseAt, deep, dictionary.Learning, _automaticComma);
         if (after == null) return null;
         var edit = new WritingEdit(_text, after) { Live = true };
         return edit.IsSafeLiveEdit && !edit.ChangesPersonal(dictionary) ? edit : null;
@@ -482,7 +516,8 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
             (i + 1 < a.Length && a[i] == b[i + 1] && a[i + 1] == b[i] && a[(i + 2)..].SequenceEqual(b[(i + 2)..])));
     }
 
-    public void Applied(string result, bool russian, int[] field, bool clipped = false, bool finish = false)
+    public void Applied(string result, bool russian, int[] field, bool clipped = false, bool finish = false,
+        string? before = null)
     {
         Interlocked.Increment(ref _corrections);
         if (finish)
@@ -499,6 +534,16 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
                 clipped = false;
             }
             Remember(result, russian, field, restart: true, clipped: clipped);
+            // Запоминаем происхождение только однозначной одиночной вставки.
+            // При любом сбросе контекста или несовпадении исходной строки
+            // запятая снова считается пользовательской.
+            if (russian && LiveSentences && before != null && result.Length == before.Length + 1 &&
+                _text == result && boundary < 0)
+            {
+                var edit = new WritingEdit(before, result);
+                int at = edit.Start;
+                if (edit.InsertsComma(at)) _automaticComma = at;
+            }
         }
     }
 

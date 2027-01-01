@@ -13,7 +13,7 @@ internal sealed class TextInputGuard
 
     // Получаем свойства вместе с фокусом в одном запросе UIA. Даже короткое «в» должно
     // успеть подтвердить поле до пробела. Между нажатиями свойства не переиспользуем.
-    private static AutomationElement? ReadField(bool checkNavigation = false)
+    private static AutomationElement? ReadField(bool checkNavigation = false, bool mixedWord = false)
     {
         var request = new CacheRequest { TreeScope = TreeScope.Element };
         request.Add(AutomationElement.IsPasswordProperty);
@@ -25,6 +25,7 @@ internal sealed class TextInputGuard
             request.Add(AutomationElement.ClassNameProperty);
             request.Add(AutomationElement.ProcessIdProperty);
         }
+        if (mixedWord) request.Add(AutomationElement.AutomationIdProperty);
         using var active = request.Activate();
         var field = AutomationElement.FocusedElement;
         return field is not null && !field.Cached.IsPassword && field.Cached.IsEnabled ? field : null;
@@ -81,7 +82,31 @@ internal sealed class TextInputGuard
         return NativeMethods.HasPackageFamily(info.ProcessId, "OpenAI.Codex_2p2nqsd0c76g0");
     }
 
-    internal enum Purpose { Edit, ConfirmEnd, EditAtEnd, AfterSpace, AfterSentence }
+    private static readonly string[] RestrictedInputKinds =
+    [
+        "password", "credential", "email", "e-mail", "address", "omnibox", "url",
+        "monaco", "inputarea", "codemirror", "cm-content", "ace_text-input",
+        "codeeditor", "code-editor", "code-block", "terminal", "console"
+    ];
+
+    private static bool AllowsMixedWord(AutomationElement field)
+    {
+        var info = field.Cached;
+        return (info.ControlType == ControlType.Edit || IsMessageEditor(field)) &&
+            !RestrictedMixedInput(info.ClassName) && !RestrictedMixedInput(info.AutomationId);
+    }
+
+    internal static bool RestrictedMixedInput(string? name) => name is not null &&
+        RestrictedInputKinds.Any(kind => name.Contains(kind, StringComparison.OrdinalIgnoreCase));
+
+    // Максимум один символ слева от слова. Ссылка, имя файла и код могут
+    // содержать такой же суффикс, но у него нет самостоятельной границы.
+    internal static bool MatchesMixedToken(ReadOnlySpan<char> text, ReadOnlySpan<char> word, bool fromStart) =>
+        text.EndsWith(word, StringComparison.Ordinal) &&
+        (text.Length == word.Length && fromStart ||
+         text.Length == word.Length + 1 && text[0] is ' ' or '\u00a0');
+
+    internal enum Purpose { Edit, ConfirmEnd, EditAtEnd, AfterSpace, AfterSentence, MixedWord, LearnMark }
     public int[]? ReadyField => Origin is { IsCompletedSuccessfully: true } ? Origin.Result.Field : null;
 
     public Match Verify(string original, bool verifyText, string prefix, int[]? previousField,
@@ -89,7 +114,8 @@ internal sealed class TextInputGuard
     {
         // Даже в нативном Edit замена нескольких слов требует точного совпадения всего суффикса.
         // Бюджет длиннее только на явное завершение двойным пробелом. Буквы не ждут его.
-        var timeout = purpose == Purpose.ConfirmEnd ? 60 : purpose is Purpose.AfterSpace or Purpose.AfterSentence ? 90 : original == " " ? 220 :
+        var timeout = purpose is Purpose.ConfirmEnd or Purpose.MixedWord ? 60 :
+            purpose is Purpose.AfterSpace or Purpose.AfterSentence ? 90 : original == " " ? 220 :
             _firstCheck ? 120 : prefix.Length > 0 ? 90 : 60;
         // Отсчёт для второго пробела включает проверку регистра на этом же нажатии.
         long deadline = (startedAt ?? Environment.TickCount64) + timeout;
@@ -136,14 +162,22 @@ internal sealed class TextInputGuard
         return query;
     }
 
+    // Единственная проверка вне потока ввода. Нужны и три точных слова со
+    // знаком, и фактически принятый пробел, и то же разрешённое поле.
+    internal static bool ConfirmMark(MarkSample sample) =>
+        Check(" ", sample.Field, sample.Text, Purpose.LearnMark, out _).PrefixMatches ||
+        sample.IsUndo && Check(sample.Text, sample.Field, "", Purpose.LearnMark, out _).PrefixMatches;
+
     private static Match Check(string? original, int[] id, string prefix, Purpose purpose, out bool incomplete)
     {
         incomplete = false;
         try
         {
             bool navigation = original != null && purpose != Purpose.ConfirmEnd;
-            var field = ReadField(checkNavigation: navigation);
-            if (field is null || !Automation.Compare(id, field.GetRuntimeId()))
+            bool mixed = purpose == Purpose.MixedWord;
+            bool restricted = mixed || purpose == Purpose.LearnMark;
+            var field = ReadField(checkNavigation: navigation, mixedWord: restricted);
+            if (field is null || !Automation.Compare(id, field.GetRuntimeId()) || restricted && !AllowsMixedWord(field))
                 return default;
             if (original is null)
                 return new Match(id, true);
@@ -168,9 +202,13 @@ internal sealed class TextInputGuard
                 return default;
             // В однострочном поле Chromium последний пробел иногда уже за концом
             // DocumentRange. Пробел и слово перед ним всё равно проверяем буквально.
-            var document = purpose == Purpose.Edit ? null : ((TextPattern)pattern).DocumentRange;
-            if (document != null && caret.CompareEndpoints(TextPatternRangeEndpoint.End,
-                    document, TextPatternRangeEndpoint.End) < 0)
+            bool wpf = navigation && field.Cached.FrameworkId == "WPF";
+            // В режиме замены шаг после вставки знака может сдвинуть
+            // каретку на одну букву дальше. В WPF нужен конец поля.
+            var document = purpose == Purpose.Edit && !wpf ? null : ((TextPattern)pattern).DocumentRange;
+            int fromEnd = document == null ? 0 : caret.CompareEndpoints(TextPatternRangeEndpoint.End,
+                document, TextPatternRangeEndpoint.End);
+            if (fromEnd < 0 || (mixed || wpf) && fromEnd != 0)
             {
                 // Сразу после пробела Chromium может показать новый конец
                 // документа вместе со старой кареткой. Только повторная полная
@@ -181,8 +219,12 @@ internal sealed class TextInputGuard
 
             // Не читаем документ. При расхождении в начале допустима только замена текущего слова.
             var length = prefix.Length + original.Length;
-            var moved = caret.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -length);
-            var text = caret.GetText(length + 1);
+            var read = mixed ? length + 1 : length;
+            var moved = caret.MoveEndpointByUnit(TextPatternRangeEndpoint.Start, TextUnit.Character, -read);
+            var text = caret.GetText(read + 1);
+            if (mixed && !MatchesMixedToken(text, original, document != null &&
+                caret.CompareEndpoints(TextPatternRangeEndpoint.Start, document, TextPatternRangeEndpoint.Start) == 0))
+                return default;
             // Chromium в contenteditable показывает только что набранный пробел как U+00A0.
             // Исключение только для этого одного символа при завершении проверенной фразы.
             bool trailingBlank = original == " " && prefix.Length > 0 && text.EndsWith('\u00a0');
@@ -194,7 +236,7 @@ internal sealed class TextInputGuard
             // Не судим о направлении по языку: в WPF и Chromium русская фраза
             // может находиться в абзаце с обратным ходом стрелок.
             bool? leftToRight = null;
-            if (navigation)
+            if (navigation && purpose != Purpose.LearnMark)
             {
                 // В составном документе WPF направление фрагмента может отличаться
                 // от направления абзаца, по которому движется курсор.
@@ -209,8 +251,7 @@ internal sealed class TextInputGuard
             }
             bool fromStart = purpose is Purpose.AfterSpace or Purpose.AfterSentence && document != null &&
                 caret.CompareEndpoints(TextPatternRangeEndpoint.Start, document, TextPatternRangeEndpoint.Start) == 0;
-            bool matched = text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal);
-            bool wpf = navigation && field.Cached.FrameworkId == "WPF";
+            bool matched = mixed || text.Length == length && text.StartsWith(prefix, StringComparison.Ordinal);
             // Проверка фокуса последняя. Даже в пределах одного HWND мог смениться редактор.
             if (ReadField() is not { } current || !Automation.Compare(id, current.GetRuntimeId()))
                 return default;

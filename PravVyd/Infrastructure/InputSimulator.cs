@@ -174,12 +174,25 @@ public static class InputSimulator
 
     // В полях с маской и браузерах лимит может быть недоступен. Не удаляем хвост,
     // чтобы отказ редактора принять ещё один символ не уничтожал уже набранные буквы.
-    internal static bool TryInsertions(WritingEdit edit, int offset, bool appendSpace)
+    internal static bool TryInsertions(WritingEdit edit, int offset, bool appendSpace, bool wpf)
+    {
+        var inputs = InsertionKeys(edit, offset, appendSpace, wpf);
+        return inputs.Length > 0 && NativeMethods.SendInput((uint)inputs.Length, inputs,
+            Marshal.SizeOf<NativeMethods.INPUT>()) >= inputs.Length - 1;
+    }
+
+    internal static NativeMethods.INPUT[] InsertionKeys(WritingEdit edit, int offset, bool appendSpace, bool wpf)
     {
         var suffix = edit.Before.Length - offset;
         int added = edit.After.Length - edit.Before.Length;
         if (suffix is < 0 or > RussianPunctuation.MaxSuffix || !edit.InsertionsOnly(offset))
-            return false;
+            return [];
+        // WPF может уже находиться в режиме замены при запуске. Один
+        // знак перед пробелом не заденет букв. У второго знака позиция
+        // зависит от того, был ли принят первый и сдвинулся ли текст.
+        if (wpf && (added != 1 || suffix == 0 || edit.Before[offset] != ' ' ||
+            edit.After[offset] is not (',' or '.' or '?' or '!' or ':') ||
+            !edit.Before.AsSpan(offset).SequenceEqual(edit.After.AsSpan(offset + 1)))) return [];
         var inputs = new NativeMethods.INPUT[4 * suffix + 2 * added + (appendSpace ? 2 : 0)];
         int pos = 0;
         void Press(ushort vk)
@@ -205,24 +218,32 @@ public static class InputSimulator
             }
         }
         if (appendSpace) Press(NativeMethods.VK_SPACE);
-        return NativeMethods.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<NativeMethods.INPUT>())
-            >= inputs.Length - 1;
+        return inputs[..pos];
     }
 
     // Если редактор отверг символ, исходный всё ещё выделен. Стрелка влево
     // в обоих случаях возвращает каретку к началу заменяемого символа.
-    internal static bool TrySubstitutions(WritingEdit edit, int offset)
+    internal static bool TrySubstitutions(WritingEdit edit, int offset, bool afterSpace = false)
+    {
+        var inputs = SubstitutionKeys(edit, offset, afterSpace);
+        return inputs.Length > 0 && NativeMethods.SendInput((uint)inputs.Length, inputs,
+            Marshal.SizeOf<NativeMethods.INPUT>()) >= inputs.Length - 1;
+    }
+
+    internal static NativeMethods.INPUT[] SubstitutionKeys(WritingEdit edit, int offset, bool afterSpace)
     {
         int suffix = edit.Before.Length - offset;
         if (offset < 0 || suffix is <= 0 or > RussianPunctuation.MaxSuffix || edit.Before.Length != edit.After.Length)
-            return false;
-        var inputs = new NativeMethods.INPUT[12 * suffix + 2];
+            return [];
+        if (afterSpace && !edit.RevisesComma(offset)) return [];
+        var inputs = new NativeMethods.INPUT[12 * suffix + (afterSpace ? 4 : 2)];
         int pos = 0;
         void Press(ushort vk)
         {
             inputs[pos++] = Key(vk, false, ReplacementTag);
             inputs[pos++] = Key(vk, true, ReplacementTag);
         }
+        if (afterSpace) Press(NativeMethods.VK_LEFT);
         for (int i = 0; i < suffix; i++) Press(NativeMethods.VK_LEFT);
         for (int i = offset; i < edit.After.Length; i++)
         {
@@ -237,8 +258,9 @@ public static class InputSimulator
             }
             Press(NativeMethods.VK_RIGHT);
         }
-        Press(NativeMethods.VK_SPACE);
-        return NativeMethods.SendInput((uint)pos, inputs, Marshal.SizeOf<NativeMethods.INPUT>()) >= pos - 1;
+        if (afterSpace) Press(NativeMethods.VK_RIGHT);
+        else Press(NativeMethods.VK_SPACE);
+        return inputs[..pos];
     }
 
     private static NativeMethods.INPUT UnicodeKey(char ch, bool keyUp) => new()

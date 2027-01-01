@@ -6,7 +6,7 @@ using System.Text.Json;
 namespace PravVyd.Infrastructure;
 
 /// <summary>Локальные счётчики слов. Не сохраняет текст, последовательность ввода или названия окон.</summary>
-internal sealed class LearnedWords : IDisposable
+internal sealed partial class LearnedWords : IDisposable
 {
     private const byte Threshold = 3;
     private const byte Confirmed = 4;
@@ -25,7 +25,7 @@ internal sealed class LearnedWords : IDisposable
     private int _retryDelay = 1500;
     private int _generation;
 
-    private sealed record Profile(byte[] Key, Dictionary<string, byte> Scores);
+    private sealed record Profile(byte[] Key, Dictionary<string, byte> Scores, Dictionary<string, byte>? Punctuation = null);
 
     public LearnedWords(string path, bool enabled)
     {
@@ -45,6 +45,12 @@ internal sealed class LearnedWords : IDisposable
                 profile.Scores.Count > MaxEntries || profile.Scores.Any(p =>
                     p.Key.Length != 64 || !p.Key.All(char.IsAsciiHexDigit) || p.Value is < 1 or > Confirmed))
                 throw new InvalidDataException();
+            if (profile.Punctuation is { } marks)
+            {
+                if (marks.Count > MaxPunctuation || marks.Any(p => p.Key.Length != 64 ||
+                    !p.Key.All(char.IsAsciiHexDigit) || p.Value is 0 or > 15)) throw new InvalidDataException();
+                _punctuation = marks;
+            }
             _key = profile.Key;
             _scores = profile.Scores;
         }
@@ -82,7 +88,7 @@ internal sealed class LearnedWords : IDisposable
         get
         {
             lock (_gate)
-                return (_scores.Values.Count(n => n >= Threshold), _scores.Count > 0 || _loadFailed,
+                return (_scores.Values.Count(n => n >= Threshold), _scores.Count > 0 || _punctuation.Count > 0 || _loadFailed,
                     _loadFailed || _saveFailed);
         }
     }
@@ -155,10 +161,14 @@ internal sealed class LearnedWords : IDisposable
                     _scores[opposite] = Threshold;
             }
             _scores[id] = manual ? Confirmed : (byte)(previous + 1);
-            if (!_dirty || _saveFailed)
-                _timer.Change(750, Timeout.Infinite);
-            _dirty = true;
+            MarkChanged();
         }
+    }
+
+    private void MarkChanged()
+    {
+        if (!_dirty || _saveFailed) _timer.Change(750, Timeout.Infinite);
+        _dirty = true;
     }
 
     // Снимок под короткой блокировкой. Шифрование и запись выполняются вне потока клавиатуры.
@@ -167,12 +177,14 @@ internal sealed class LearnedWords : IDisposable
         lock (_writer)
         {
             KeyValuePair<string, byte>[] snapshot;
+            Dictionary<string, byte>? marks;
             byte[] key;
             lock (_gate)
             {
                 if (!_dirty)
                     return;
                 snapshot = _scores.ToArray();
+                marks = _punctuation.Count == 0 ? null : new(_punctuation);
                 key = _key;
                 _dirty = false;
             }
@@ -180,7 +192,7 @@ internal sealed class LearnedWords : IDisposable
             {
                 var scores = snapshot.OrderBy(p => p.Key, StringComparer.Ordinal)
                     .ToDictionary(p => p.Key, p => p.Value);
-                var data = JsonSerializer.SerializeToUtf8Bytes(new Profile(key, scores));
+                var data = JsonSerializer.SerializeToUtf8Bytes(new Profile(key, scores, marks));
                 var encrypted = ProtectedData.Protect(data, null, DataProtectionScope.CurrentUser);
                 Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
                 File.WriteAllBytes(_path + ".tmp", encrypted);
@@ -223,6 +235,7 @@ internal sealed class LearnedWords : IDisposable
             {
                 _generation++;
                 _scores.Clear();
+                _punctuation.Clear();
                 _retryDelay = 1500;
                 _key = RandomNumberGenerator.GetBytes(32);
                 _loadFailed = _saveFailed = _dirty = false;

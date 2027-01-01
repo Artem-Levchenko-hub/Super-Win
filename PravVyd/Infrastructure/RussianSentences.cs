@@ -234,7 +234,8 @@ internal static partial class RussianSentences
     }
 
     internal static string? Boundary(string text, ReadOnlySpan<MarkScores> scores, bool clipped, bool capitalize,
-        int pauseAt = -1, ReadOnlySpan<MarkScores> detail = default)
+        int pauseAt = -1, ReadOnlySpan<MarkScores> detail = default,
+        LearnedWords? preferences = null, int automaticComma = -1)
     {
         if (text.Length is < 7 or > 266 || clipped && detail.IsEmpty && scores.IsEmpty) return null;
         var words = text.ToLowerInvariant().Split(' ');
@@ -249,15 +250,26 @@ internal static partial class RussianSentences
         {
             at = text.LastIndexOf(' ', at - 1);
             if (at < 1 || text.Length - at > WritingEdit.MaxLiveSuffix) return null;
-            // Не заменяем запятую, двоеточие или любой другой знак, уже стоящий в тексте.
-            if (!char.IsLetter(text[at - 1]) || !char.IsLetter(text[at + 1])) continue;
+            // Любой введённый человеком знак остаётся на месте. Единственное
+            // исключение — наша подтверждённая запятая, если уже есть продолжение.
+            bool revising = at - 1 == automaticComma && text[at - 1] == ',' && count >= 2;
+            if (!revising && !char.IsLetter(text[at - 1]) || !char.IsLetter(text[at + 1])) continue;
             int k = words.Length - count;
             var left = words.AsSpan(0, k);
             var right = words.AsSpan(k);
-            if (AwaitingReply(left, right) || QuotedContent(left)) continue;
+            if (AwaitingReply(left, right) || QuotedContent(left) || NounPhrase(left, right) ||
+                PendingQuestion(left, right) || !clipped && IntroductoryCondition(left, right)) continue;
             bool upper = char.IsUpper(text[at + 1]);
             if (upper && left[^1] is "файл" or "папку" or "книгу" or "фильм" or "проект" or "кнопку"
                 or "приложение" or "раздел" or "команду" or "статью" or "страницу" or "сайт") continue;
+            char preferred = preferences?.PreferredMark(left[^2], left[^1], right[0]) ?? default;
+            if (preferred == ' ' || preferred == ',' && revising) continue;
+            if (preferred == ',')
+            {
+                if (right.Length == 1 && right[0] is "как" or "что" or "где" or "когда" or "кто" or "куда" ||
+                    RussianPunctuation.IsIdiom(left[^2], left[^1], right[0], right.Length > 1 ? right[1] : "")) continue;
+                return text.Insert(at, ",");
+            }
             bool question = Question(left, right) || right is ["если", "да", ..] &&
                 left is ["ты" or "вы", .., "закончил" or "закончила" or "закончили" or "проверил" or "проверили",
                     "работу" or "задачу" or "проект" or "файл" or "сайт" or "приложение"];
@@ -284,17 +296,41 @@ internal static partial class RussianSentences
                 established = Predicted(left, right, score, seen > 0 ? scores[k].InitialCapital : 0, seen, upper, at == pauseAt);
             // Если один из разборов отстаёт, он не получает подтверждение
             // за счёт более нового. При обрезке начала нужны три слова справа.
+            bool personal = preferred is '.' or '?' or '!';
+            bool independent = !clipped && IndependentTransition(left, right, score, extra, seen, depth);
+            if (!personal && !established && !upper && at != pauseAt)
+            {
+                bool unambiguous = independent && (StartsRequest(right[0]) || DirectQuestion(left) || Reply(left, right));
+                if (!independent && WaitForClause(score, extra, seen, depth) ||
+                    !unambiguous && UncertainBreak(right[0], score, extra, seen, depth))
+                {
+                    // Слабая оценка модели не отменяет однозначную связку
+                    // «я уже рядом» + «можешь выходить».
+                    if (!Transition(left, right, default, default, 0, 0, 0, clipped, false)) continue;
+                    established = true;
+                }
+            }
+            bool contextual = independent ||
+                ContextualTransition(left, right, score, extra, seen, depth, clipped, at == pauseAt, revising);
+            if (revising && !personal && !contextual) continue;
+            established |= personal || contextual;
+            var latest = score;
+            var detailed = extra;
             int needed = clipped ? 3 : 2;
             if (seen < needed) score = default;
             if (depth < needed) extra = default;
             if (!established && !Transition(left, right, score, extra, Math.Max(seen, depth),
                 seen >= needed ? scores[k].InitialCapital : 0, depth >= needed ? detail[k].InitialCapital : 0,
                 clipped, at == pauseAt)) continue;
+            string previous = text[..(revising ? at - 1 : at)];
             char mark = !clipped && question ? '?' : !clipped && (Greeting(left) || Thanks(left)) ? '!' :
-                EndOfThought(text[..at], left, score, extra, clipped);
+                EndOfThought(previous, left, score, extra, clipped);
+            if (personal) mark = preferred;
+            else if (!question && !clipped && !RussianPunctuation.Declarative(previous, left))
+                mark = ContextualMark(left, latest, detailed, mark);
             char initial = text[at + 1];
             if (capitalize) initial = char.ToUpperInvariant(initial);
-            return string.Concat(text.AsSpan(0, at), $"{mark} {initial}", text.AsSpan(at + 2));
+            return string.Concat(text.AsSpan(0, revising ? at - 1 : at), $"{mark} {initial}", text.AsSpan(at + 2));
         }
         return null;
     }

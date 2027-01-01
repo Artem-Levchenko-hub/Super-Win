@@ -5,7 +5,8 @@ using static PravVyd.Infrastructure.BertEncoder;
 namespace PravVyd.Infrastructure;
 
 internal readonly record struct MarkScores(float Comma, float Dash, float Colon, float Question, float Period,
-    float Exclamation, float Plain, float InitialCapital = 0, float Boundary = 0);
+    float Exclamation, float Plain, float InitialCapital = 0, float Boundary = 0,
+    float ContextBreak = 0, float ContextQuestion = 0, float ContextComma = 0);
 
 /// <summary>RUPunct. Одна оценка для каждой границы слов, включая конец фразы.</summary>
 internal sealed class PunctuationModel
@@ -15,6 +16,7 @@ internal sealed class PunctuationModel
     private readonly Dense _classifier;
     private readonly SentenceProfile? _profile;
     internal bool Calibrated => _profile != null;
+    internal bool Contextual => _profile?.Contextual == true;
 
     public PunctuationModel(string? folder = null, bool large = false)
     {

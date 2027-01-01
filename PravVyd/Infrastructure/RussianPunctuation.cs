@@ -99,7 +99,7 @@ internal static class RussianPunctuation
     private static bool Intro(string w) => w is "кстати" or "например" or "пожалуй" or "наверное" or "видимо"
         or "безусловно" or "разумеется" or "похоже" or "вероятно";
 
-    private static bool IsIdiom(string previous, string left, string right, string next)
+    internal static bool IsIdiom(string previous, string left, string right, string next)
     {
         if (right is "как" && next is "будто" && (Pronoun(left) || left is "это" or "всё" or "все" or "тут"))
             return true;
@@ -159,6 +159,15 @@ internal static class RussianPunctuation
                 or "так" or "же" or "точно" or "работает" or "работало" or "будет") return ",";
         if (left == "что" && prev == "если" && i == 1 && !clipped && (Pronoun(right) || Request(right)))
             return ",";
+        // «Версия пока не работает» — наречие. Ждём сказуемого и
+        // отличаем оборот «подождём, пока не заработает» от отрицания.
+        if (right == "пока" && next is "" or "что") return null;
+        if (right == "пока" && next == "не")
+        {
+            if (i + 3 >= words.Length || Infinitive(words[i + 3])) return null;
+            if (left is "жди" or "ждём" or "ждем" or "ждали" or "подождём" or "подождем" or "подождите")
+                return ",";
+        }
         if (right == "пока" && left is "может" or "могут" or "можно" or "нужно" or "должно" or "будет" or "будут"
             or "работает" or "работало" or "жду" or "подожди" or "подожду")
         {
@@ -266,6 +275,8 @@ internal static class RussianPunctuation
 
         // Не считать неполное «что», «когда» или «как» доказательством придаточного.
         if (next.Length == 0 && !final) return null;
+        if (extended && !clipped && i >= 1 &&
+            RussianSentences.IntroductoryCondition(words.AsSpan(0, i + 1), words.AsSpan(i + 1))) return ",";
         if (extended && ClauseEnd(words, i, score.Comma, clipped)) return ",";
         if (right == "что" && left is "думаю" or "знаю" or "считаю" or "понимаю" or "казалось" or "вижу"
             or "понял" or "поняла" or "говорит" or "говорят" or "сказал" or "кажется" or "уверен" or "уверена"
@@ -467,9 +478,8 @@ internal static class RussianPunctuation
         return EndMark(text, words, score, clipped: false);
     }
 
-    private static char EndMark(string text, string[] words, MarkScores score, bool clipped)
+    internal static bool Declarative(string text, ReadOnlySpan<string> words, bool clipped = false)
     {
-        string a = words[0], b = words[1];
         int comma = text.LastIndexOf(',');
         if (comma >= 0 && comma + 2 < text.Length)
         {
@@ -478,14 +488,22 @@ internal static class RussianPunctuation
                 or "сложно сказать" or "я уже забыл" || tail.EndsWith(" неизвестно", StringComparison.Ordinal) ||
                 tail.EndsWith(" непонятно", StringComparison.Ordinal) || tail.EndsWith(" неясно", StringComparison.Ordinal) ||
                 tail.StartsWith("никто ", StringComparison.Ordinal) && tail.EndsWith(" не знает", StringComparison.Ordinal))
-                return '.';
+                return true;
         }
+        if (clipped || words.Length < 2) return false;
+        string a = words[0], b = words[1];
+        return a == "чем" && words[2..].Contains("тем") ||
+            a == "кто" && words[2..].ContainsAny("тот", "тому", "того") ||
+            a == "когда" && words.Contains("тогда") ||
+            a is "сколько" or "кто" or "где" or "куда" or "как" && b == "бы" && words.Contains("ни");
+    }
+
+    private static char EndMark(string text, string[] words, MarkScores score, bool clipped)
+    {
+        string a = words[0], b = words[1];
+        if (Declarative(text, words, clipped)) return '.';
         if (!clipped)
         {
-            if (a == "чем" && Array.IndexOf(words, "тем", 2) >= 2 ||
-                a == "кто" && Array.FindIndex(words, 2, t => t is "тот" or "тому" or "того") >= 2 ||
-                a == "когда" && words.Contains("тогда") ||
-                a is "сколько" or "кто" or "где" or "куда" or "как" && b == "бы" && words.Contains("ни")) return '.';
             if (a is "спасибо" or "благодарю" && b is "большое" or "огромное" or "тебя" ||
                 a is "большое" or "огромное" && b == "спасибо") return '!';
             if (Request(a) || a is "предлагаю" or "давай" or "давайте" or "надо" or "хочу" or "интересно" ||
