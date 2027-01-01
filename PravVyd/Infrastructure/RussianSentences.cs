@@ -248,7 +248,7 @@ internal static class RussianSentences
         for (int count = 1; count <= 4 && words.Length - count >= 2; count++)
         {
             at = text.LastIndexOf(' ', at - 1);
-            if (at < 1 || text.Length - at > 50) return null;
+            if (at < 1 || text.Length - at > WritingEdit.MaxLiveSuffix) return null;
             // Не заменяем запятую, двоеточие или любой другой знак, уже стоящий в тексте.
             if (!char.IsLetter(text[at - 1]) || !char.IsLetter(text[at + 1])) continue;
             int k = words.Length - count;
@@ -281,7 +281,89 @@ internal static class RussianSentences
         return null;
     }
 
-    internal static string? Connect(string text, bool clipped)
+    // «Проверь, как работает сайт, и расскажи». Второй глагол должен
+    // продолжать исходную просьбу, а не перечисление внутри неё.
+    private static int ReturnToRequest(string[] w, string[] raw)
+    {
+        if (w.Length < 5) return -1;
+        // «Проверил, как он работает и подсказал ли он...» — два вопроса.
+        // После глагола прошедшего времени ждём подтверждения новой просьбы.
+        bool past = w[^1] is "что" or "как" or "где" or "почему" or "мне" or "нам" &&
+            w[^2] is "подсказал" or "подсказала" or "рассказал" or "рассказала" or "объяснил"
+            or "объяснила" or "показал" or "показала" or "предложил" or "предложила";
+        bool request = Command(w[^1]) && w[^1] != "пришли" ||
+            w[^1] is "опиши" or "опишите" or "сформулируй" or "предложи" or "протестируй" or "протестируйте";
+        if (!request && !past) return -1;
+        int link = w.Length - (past ? 3 : 2);
+        if (w[link] is "потом" or "снова" or "опять" or "затем" or "заодно") link--;
+        else if (w[link] == "раз" && w[link - 1] is "ещё" or "еще") link -= 2;
+        if (link < 3 || raw[link] != "и" || raw[link - 1].Length != w[link - 1].Length) return -1;
+        int i = link - 1;
+        while (i >= 0 && i >= link - 13 && raw[i].Length == w[i].Length) i--;
+        if (i < 0 || !raw[i].EndsWith(',')) return -1;
+        var clause = w.AsSpan(i + 1, link - i - 1);
+        if (request && clause is ["чтобы", "он" or "она" or "они" or "всё" or "программа" or "это", _, ..]
+            && (Command(w[0]) || w[0] is "давай" or "давайте" ||
+                w[0] == "а" && (Command(w[1]) || w[1] is "давай" or "давайте")))
+            return link - 1;
+        if (request && w[i] is not ("проверь" or "проверьте" or "посмотри" or "посмотрите" or "выясни"
+            or "выясните" or "узнай" or "узнайте" or "изучи" or "изучите")) return -1;
+        if (past && (i < 2 || w[i - 2] != "чтобы" || w[i - 1] != "ты" || w[i].EndsWith('а') != w[^2].EndsWith('а') ||
+            w[i] is not ("проверил" or "проверила" or "посмотрел" or "посмотрела" or "выяснил" or "выяснила")))
+            return -1;
+        return clause is
+            ["как", "это" or "он" or "она" or "всё" or "сайт" or "программа" or "приложение",
+                "работает" or "выглядит" or "устроено" or "справляется" or "запускается"] or
+            ["как", "работает" or "выглядит" or "запускается", "сайт" or "программа" or "приложение" or "система"] or
+            ["насколько", "хорошо" or "быстро" or "точно", "он" or "она" or "это" or "программа",
+                "работает" or "справляется" or "отвечает"] ? link - 1 : -1;
+    }
+
+    // В «чтобы, если я ошибусь, ты помог» не ставим первую запятую
+    // заранее. Вариант «если ... то ...» требует другого оформления.
+    // Возвращаем по одной вставке за пробел в пределах доступного хвоста.
+    private static (int Open, int Close, bool Adverb)? NestedClause(string[] w, string[] raw)
+    {
+        bool Unmarked(int from, int to)
+        {
+            for (int j = from; j < to; j++)
+                if (raw[j].Length != w[j].Length) return false;
+            return true;
+        }
+        for (int i = w.Length - 5; i >= 1 && i >= w.Length - 11; i--)
+        {
+            if (w[i] != "чтобы" || !raw[i - 1].EndsWith(',') || w[i + 1] is not ("когда" or "если") ||
+                w[i + 2] != "я") continue;
+            int end = i + 3;
+            if (w[end] is "пишу" or "набираю" or "ввожу" or "напишу" or "открываю" or "открою")
+            {
+                end++;
+                if (w[end] is "новое" or "длинное" or "следующее" or "первое") end++;
+                if (end >= w.Length || w[end] is not ("текст" or "слово" or "сообщение" or "предложение"
+                    or "файл" or "приложение" or "окно" or "сайт")) continue;
+            }
+            else if (w[end] is not ("ошибусь" or "закончу" or "вернусь" or "приду" or "печатаю"))
+                continue;
+            int resume = end + 1;
+            if (resume >= w.Length) continue;
+            bool adverb = w.AsSpan(resume) is ["сразу", "было" or "можно" or "появлялась" or "открывалось", ..];
+            if (adverb)
+            {
+                // «Если я открою файл сразу» и «сразу появлялась подсказка»
+                // допускают разные границы. Поставленный автором знак важнее.
+                if (raw[resume].EndsWith(',')) end = resume;
+                else if (raw[resume] != "сразу") continue;
+            }
+            else if (!Subject(w[resume]) && w[resume] is not ("программа" or "система" or "пользователь")) continue;
+            // «Если я напишу, сообщение ты не отправляй»: запятая
+            // автора уже закрыла условие, даже если дальше есть существительное.
+            if (Unmarked(i + 1, end) && (raw[i].Length == w[i].Length || raw[i].EndsWith(',')) &&
+                (raw[end].Length == w[end].Length || raw[end].EndsWith(','))) return (i, end, adverb);
+        }
+        return null;
+    }
+
+    internal static string? Connect(string text, bool clipped, int pauseAt = -1)
     {
         if (text.Length is < 6 or > 266) return null;
         var raw = text.Split(' ');
@@ -295,10 +377,48 @@ internal static class RussianSentences
             return start;
         }
         bool Plain(int i) => raw[i].Length == w[i].Length;
-        string After(int i, string mark = ",") => text.Insert(At(i) + raw[i].Length, mark);
+        int End(int i) => At(i) + raw[i].Length;
+        string After(int i, string mark = ",") => text.Insert(End(i), mark);
 
         if (!clipped && ContactClause(w) is >= 0 and var contact && Plain(contact))
             return After(contact);
+        if (!clipped && NestedClause(w, raw) is { } nested)
+        {
+            // «Открою сразу, было видно» и «открою, сразу было видно».
+            // Без подсказки разрешена только общая для обоих чтений
+            // запятая перед «когда». Паузу учитываем до первой правки.
+            bool ambiguous = nested.Adverb && Plain(nested.Close);
+            if (ambiguous && pauseAt == End(nested.Close)) return After(nested.Close);
+            if (ambiguous && pauseAt == End(nested.Close + 1)) return After(nested.Close + 1);
+            if (Plain(nested.Open) && text.Length - End(nested.Open) <= WritingEdit.MaxLiveSuffix &&
+                (!ambiguous || w[nested.Open + 1] == "когда" &&
+                    w.AsSpan(nested.Close + 1) is ["сразу", "было", "видно" or "понятно" or "ясно", ..]))
+                return After(nested.Open);
+            if (!ambiguous && Plain(nested.Close)) return After(nested.Close);
+        }
+        if (!clipped && ReturnToRequest(w, raw) is >= 0 and var request)
+            return After(request);
+        if (n >= 4 && Plain(n - 4) && w[^4] is "проверить" or "посмотреть" or "посмотри" or "проверь"
+            or "узнать" or "выяснить" && w[^3] == "как" && w[^2] is "всё" or "это" &&
+            w[^1] is "устроено" or "работает" or "выглядит" or "происходит")
+            return After(n - 4);
+        if (n >= 3 && Plain(n - 3) &&
+            (w[^3] is "проверил" or "проверила" or "посмотрел" or "посмотрела" or "выяснил" or "выяснила" &&
+                w[^2] == "насколько" && w[^1] is "хорошо" or "быстро" or "точно" ||
+             w[^3] is "подсказал" or "подсказала" or "рассказал" or "рассказала" or "объяснил" or "объяснила" &&
+                w[^2] == "что" && (Subject(w[^1]) || w[^1] is "можно" or "нужно" or "надо" or "будет")))
+            return After(n - 3);
+        if (n >= 5 && Plain(n - 4) && w[^3] == "даже" && w[^2] is "когда" or "если" &&
+            (Ready(w[^4]) || w[^4] is "работал" or "работала" or "работало" or "работали" or "работать") &&
+            (Subject(w[^1]) || w[^1] is "интернет" or "сеть" or "связь" or "программа" or "нет" or "всё"))
+            return After(n - 4);
+        if (n >= 4 && Plain(n - 4) && w[^3] == "чтобы" &&
+            w[^4] is "печатаю" or "пишу" or "набираю" or "запускаю" or "закончу" or "закончишь" or "завершишь"
+                or "ждать" or "проверить" or "исправить" or "текст" or "сообщение" or "файл" &&
+            w.AsSpan(n - 2) is ["не", "приходилось" or "пришлось" or "нужно" or "ждать" or "тратить"] or
+                ["я", "мог" or "могла" or "знал" or "знала" or "понимал" or "понимала"] or
+                ["мне" or "нам", "не" or "было"])
+            return After(n - 4);
         if (n >= 4 && Plain(n - 3) && w[^3] is "спросить" or "уточнить" or "узнать" &&
             w[^2] == "а" && w[^1] is "можно" or "можешь" or "можете" or "можем" or "что" or "как" or "когда" or "почему")
             return After(n - 3);
@@ -324,8 +444,11 @@ internal static class RussianSentences
         if (n >= 5 && w[^4] == "не" && w[^3] is "знаю" or "знаем" && Plain(n - 3) &&
             w[^2] == "есть" && w[^1] is "ощущение" or "подозрение" or "впечатление") return After(n - 3);
         if (n >= 5 && w[^3] is "пока" or "когда" && Subject(w[^2]) && Plain(n - 4) &&
-            w[^4] is "само" or "автоматически" or "ошибки" or "текст" or "знаки" or "запятые" or "предложения" &&
-            (RussianGrammar.IsPredicate(w[^2], w[^1]) || w[^1] is "печатаю" or "пишу" or "печатаешь" or "пишешь"))
+            (w[^4] is "само" or "автоматически" or "ошибки" or "текст" or "знаки" or "запятые" or "предложения" &&
+                (RussianGrammar.IsPredicate(w[^2], w[^1]) || w[^1] is "печатаю" or "пишу" or "печатаешь" or "пишешь")
+             || w[^4] is "исправлялось" or "исправлялись" or "исправлял" or "сохранялся" or "сохранялось" &&
+                w.AsSpan(n - 2) is ["я", "набираю" or "ввожу" or "пишу" or "печатаю"] or
+                    ["ты", "набираешь" or "вводишь" or "пишешь" or "печатаешь"]))
             return After(n - 4);
         if (!clipped && n >= 4 && w[0] == "может" && w[1] == "быть" && Plain(1) &&
             Subject(w[2]) && w[3] is not ("и" or "или" or "либо" or "а"))

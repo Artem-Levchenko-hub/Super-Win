@@ -285,8 +285,11 @@ internal static class RussianConversation
         if (extended && next is "и" && i >= 2 && i + 2 < words.Length &&
             word is "работает" or "работают" or "устроено" or "устроен" or "устроена" or "устроены" or "выглядит" &&
             PlainGap(text, words[i + 1], words[i + 2]) &&
-            words[i + 2].Read(lower) is "улучшить" or "исправить" or "добавить" or "предложить" or "сделать"
-                or "применить" or "реализовать" or "обновить" or "изменить" or "повторить" or "сравнить")
+            (words[i + 2].Read(lower) is "улучшить" or "исправить" or "добавить" or "предложить" or "сделать"
+                or "применить" or "реализовать" or "обновить" or "изменить" or "повторить" or "сравнить" ||
+                // «Узнать, как это работает и объяснить ли это коллегам».
+                i + 3 < words.Length && words[i + 3].Read(lower) is not "ли" &&
+                words[i + 2].Read(lower) is "рассказать" or "объяснить" or "показать" or "описать" or "подсказать"))
         {
             for (int j = i - 1; j >= 1 && j >= i - 4 && PlainGap(text, words[j], words[j + 1]); j--)
             {

@@ -4,6 +4,7 @@ namespace PravVyd.Infrastructure;
 
 internal readonly record struct WritingEdit(string Before, string After)
 {
+    internal const int MaxLiveSuffix = 50;
     internal bool Live { get; init; }
     internal bool ExpandWord { get; init; }
     // Точка и заглавная — одна правка с точным положением буквы.
@@ -19,7 +20,7 @@ internal readonly record struct WritingEdit(string Before, string After)
         get
         {
             int at = Start;
-            if (Before.Length - at is <= 0 or > 50 || After.Length <= at) return false;
+            if (Before.Length - at is <= 0 or > MaxLiveSuffix || After.Length <= at) return false;
             if (!ExpandWord) return After.Length <= Before.Length || InsertionsOnly(at) || SentenceStart(at);
             // Заменить часть слова на более длинную можно только с известным
             // запасом длины в редакторе. Остальные слова должны совпадать.
@@ -320,7 +321,8 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
             // ни обращения к редактору для построения варианта не требуется.
             var split = !CapitalizeAfterStop || places
                 ? RussianSentences.Boundary(before, scores, _clipped, CapitalizeAfterStop, _pauseAt) : null;
-            var improved = split ?? RussianSentences.Connect(before, _clipped) ?? RussianFluency.Correct(before, _clipped);
+            var improved = split ?? RussianSentences.Connect(before, _clipped, _pauseAt) ??
+                RussianFluency.Correct(before, _clipped);
             if (improved != null)
             {
                 // Если редактор подтвердит только один дополнительный символ,
