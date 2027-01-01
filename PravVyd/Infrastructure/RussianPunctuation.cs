@@ -131,6 +131,17 @@ internal static class RussianPunctuation
         };
     }
 
+    // Только одновременные занятия. После «сказал, что напишет»
+    // подтверждение «и она написала» уже может быть словами автора.
+    private static bool Ongoing(string subject, string verb) => subject switch
+    {
+        "он" or "она" => verb is "учится" or "работает" or "пишет" or "преподаёт" or "преподает"
+            or "занимается" or "живёт" or "живет" or "изучает" or "готовится",
+        "они" => verb is "учатся" or "работают" or "пишут" or "преподают" or "занимаются" or "живут"
+            or "изучают" or "готовятся",
+        _ => false
+    };
+
     private static string? Choose(string[] words, int i, MarkScores score, int seen,
         bool rule, bool extended, bool final, bool clipped, bool rightMarked, bool statement)
     {
@@ -139,6 +150,8 @@ internal static class RussianPunctuation
         string next = i + 2 < words.Length ? words[i + 2] : "";
         if (right == "и" && next == "так" && i + 3 < words.Length && words[i + 3] is "далее" or "дальше")
             return null;
+        if (extended && !clipped && !final && i >= 1 && right == "мы" &&
+            RussianSentences.AwaitingReply(words.AsSpan(0, i + 1), words.AsSpan(i + 1))) return null;
         bool beginning = !clipped && i == 0;
         // «Сделай так, как я прошу», но «сделай так как можно быстрее» и «так как уже поздно».
         if (left == "так" && right == "как" && (Pronoun(next) || next is "мне" or "вам" or "нам") &&
@@ -155,6 +168,14 @@ internal static class RussianPunctuation
                 left is "жду" or "подожди" or "подожду" ||
                 score.Comma >= .6f || verb is "закончится" or "появится" or "получится" or "заработает")) return ",";
         }
+        // Однородные части косвенной речи могут повторять подлежащее:
+        // «Она сказала, что он учится и он работает». Второе лицо
+        // может начинать отдельную просьбу «...и ты это запомни».
+        if (!clipped && i >= 4 && right == "и" && i + 3 < words.Length && next == words[3] &&
+            words[2] == "что" && Pronoun(words[0]) && words[1] is ("сказал" or "сказала" or "сказали"
+                or "говорит" or "говорят" or "рассказал" or "рассказала" or "рассказали") &&
+            Ongoing(next, words[4]) && Ongoing(next, words[i + 3]))
+            return null;
         if (right == "и" && Pronoun(next) && i > 1 && !clipped && Pronoun(words[0]) &&
             words[1] is "знаю" or "знаешь" or "знаем" or "помню" or "понимаю" or "видел" or "вижу" or "слышал")
             for (int j = 2; j < i; j++)

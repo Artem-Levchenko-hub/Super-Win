@@ -36,8 +36,29 @@ internal static class RussianSentences
         or "вопрос" or "название" or "команда" or "пример" or "кнопка" or "файл" or "текст" or "напечатай"
         or "переведи" or "произнеси" or "назови" or "исправь" or "цитата" or "повтори";
 
-    private static bool Question(ReadOnlySpan<string> left)
+    // В этой позиции недостаточно суффикса «ть» — «как часть» является оборотом.
+    private static bool KnownAction(string word) => Action(word) || word is "сделать" or "решить" or "попробовать"
+        or "продолжить" or "обсудить" or "начать" or "закончить" or "улучшить" or "ускорить" or "упростить"
+        or "исправить" or "написать" or "писать" or "помочь" or "пойти" or "сказать" or "поступить" or "быть";
+
+    private static bool Intent(ReadOnlySpan<string> words) => words is
+        ["я", "хочу", ..] or ["мы", "хотим", ..] or ["я", "буду", "ждать", ..] or ["мы", "будем", "ждать", ..];
+
+    private static bool Question(ReadOnlySpan<string> left, ReadOnlySpan<string> right)
     {
+        // «Ты не знаешь, когда он приедет?» и «Не знаю, когда он приедет»
+        // требуют разных знаков. Опираемся на начало всей реплики.
+        // Справа нужна самостоятельная реплика, иначе «обсудить что
+        // будем делать» может оказаться частью того же вопроса.
+        if (Intent(right) || right is ["мне" or "нам", "кажется", ..])
+        {
+            if (left is ["ты", "не", "знаешь", "когда", _, _] or ["вы", "не", "знаете", "когда", _, _])
+                return left is [.., "он" or "она", "приедет" or "придёт" or "придет" or "вернётся" or "вернется"]
+                    or [.., "они", "приедут" or "придут" or "вернутся"];
+            if (left is ["как", "ты", "думаешь", "стоит", "ли", ..] or
+                ["как", "вы", "думаете", "стоит", "ли", ..])
+                return KnownAction(left[^1]);
+        }
         if (left is ["привет", "как", "дела"] or ["как", "дела"] or ["как", "ты"] or ["как", "вы"]
             or ["ты" or "вы", "где" or "как"] or ["где", "ты" or "вы"]) return true;
         if (left[0] == "как" && left[1] is "думаешь" or "думаете" or "считаешь" or "считаете")
@@ -52,6 +73,33 @@ internal static class RussianSentences
     private static bool Greeting(ReadOnlySpan<string> left) =>
         left is ["добрый", "день" or "вечер"] or ["доброе", "утро"];
 
+    private static bool Reunion(ReadOnlySpan<string> part) => part is
+        ["давно", "тебя" or "вас", "не", "видел" or "видела" or "видели" or "слышал" or "слышала" or "слышали"]
+        or ["мы", "давно", "не", "виделись" or "общались" or "встречались" or "созванивались"]
+        or ["давно", "не", "виделись" or "общались" or "встречались" or "созванивались"];
+
+    // Не закрепляем запятую на полуслове. «Мы давно не виделись» —
+    // ответ, а «мы давно хотели узнать» может продолжить исходную мысль.
+    internal static bool AwaitingReply(ReadOnlySpan<string> left, ReadOnlySpan<string> right) =>
+        (right is ["мы", "давно"] or ["мы", "давно", "не"]) && Question(left, right);
+
+    // «Напиши мне, как только будешь дома». Ждём сказуемого, иначе
+    // «как только ты умеешь» может указывать на способ действия.
+    private static int ContactClause(ReadOnlySpan<string> words)
+    {
+        if (words.Length < 4 || words[0] is not ("напиши" or "напишите" or "позвони" or "позвоните"
+            or "сообщи" or "сообщите" or "скажи" or "скажите")) return -1;
+        int start = words[1] is "мне" or "нам" or "ему" or "ей" or "им" ? 2 : 1;
+        if (words[start..] is not ["как", "только", ..]) return -1;
+        words = words[(start + 2)..];
+        if (words is ["ты" or "вы", ..]) words = words[1..];
+        return words is ["сможешь" or "сможете" or "приедешь" or "приедете" or "придёшь" or "придешь" or "придёте" or "придете"
+            or "закончишь" or "закончите" or "освободишься" or "освободитесь" or "вернёшься" or "вернешься"
+            or "вернётесь" or "вернетесь" or "проснёшься" or "проснешься"]
+            or ["будешь" or "будете", "дома" or "здесь" or "рядом" or "свободен" or "свободна" or "свободны"]
+            or ["будешь" or "будете", "на", "месте" or "связи" or "работе"] ? start - 1 : -1;
+    }
+
     private static bool Thanks(ReadOnlySpan<string> left) => left is ["спасибо", "большое" or "огромное"]
         or ["большое" or "огромное", "спасибо"] or ["спасибо", "за", "помощь" or "ответ" or "совет" or "работу"]
         or ["спасибо", "тебе" or "вам", "за", "помощь" or "ответ" or "совет" or "работу"];
@@ -59,6 +107,8 @@ internal static class RussianSentences
     private static bool Complete(ReadOnlySpan<string> left, bool question)
     {
         if (question || Greeting(left) || Thanks(left)) return true;
+        if (Reunion(left) || left is ["мне" or "нам", "кажется", "что", "так", "будет", "лучше"]
+            or ["так", "будет", "лучше"]) return true;
         string a = left[0], last = left[^1], prev = left[^2];
         if (a == "пока" && left is ["пока", "всё" or "все", "хорошо" or "нормально" or "отлично"]) return true;
         if (Protected(a) || a == "как" && left[1] is "только" or "будто" || a == "раз" && left.Length > 2) return false;
@@ -84,6 +134,10 @@ internal static class RussianSentences
     private static bool NewThought(ReadOnlySpan<string> left, ReadOnlySpan<string> right, bool question, bool strong)
     {
         string first = right[0], next = right.Length > 1 ? right[1] : "";
+        if (question && (Reunion(right) || right is
+            ["я", "тебя" or "вас", "жду" or "ищу" or "вижу", ..] or
+            ["мы", "тебя" or "вас", "ждём" or "ждем" or "ищем" or "видим", ..] or
+            ["мне" or "нам", "кажется", ..])) return true;
         if (Greeting(left)) return Command(first) && next.Length > 0 || first == "я" && next is "хочу" or "хотел" or "хотела";
         if (first is "можешь" or "можете" or "сможешь" or "сможете")
             return Infinitive(next) && (left[^1] is "готово" or "получилось" or "работает" || Thanks(left));
@@ -94,8 +148,12 @@ internal static class RussianSentences
         if (first is "помоги" or "помогите" && next == "пожалуйста")
             return left[^1] is "проблема" or "ошибка" or "причина" || Ready(left[^1]);
         if (first is "давай" or "давайте")
+        {
+            if (right is [_, "сначала" or "лучше" or "сегодня" or "завтра", _, ..]) next = right[2];
             return next != "" && (Infinitive(next) || next.EndsWith("ем", StringComparison.Ordinal) ||
-                next.EndsWith("им", StringComparison.Ordinal) || next is "я" or "мы" or "ещё" or "еще" or "попробуем" or "так");
+                next.EndsWith("им", StringComparison.Ordinal) || next is "я" or "мы" or "ещё" or "еще" or "попробуем" or "так"
+                or "встретимся" or "созвонимся" or "увидимся" or "прогуляемся" or "договоримся");
+        }
         if (first == "спасибо") return next is "большое" or "огромное" or "тебе" or "вам" or "за" || strong;
         if (first is "теперь" or "дальше" or "затем" or "потом")
             return left[^1] is not ("готов" or "готова" or "готовы") &&
@@ -196,10 +254,11 @@ internal static class RussianSentences
             int k = words.Length - count;
             var left = words.AsSpan(0, k);
             var right = words.AsSpan(k);
+            if (AwaitingReply(left, right)) continue;
             bool upper = char.IsUpper(text[at + 1]);
             if (upper && left[^1] is "файл" or "папку" or "книгу" or "фильм" or "проект" or "кнопку"
                 or "приложение" or "раздел" or "команду" or "статью" or "страницу" or "сайт") continue;
-            bool question = Question(left) || right is ["если", "да", ..] &&
+            bool question = Question(left, right) || right is ["если", "да", ..] &&
                 left is ["ты" or "вы", .., "закончил" or "закончила" or "закончили" or "проверил" or "проверили",
                     "работу" or "задачу" or "проект" or "файл" or "сайт" or "приложение"];
             // «Сказать спасибо» — цельное сочетание даже при уверенном прогнозе точки.
@@ -208,7 +267,11 @@ internal static class RussianSentences
             var score = seen > 0 ? scores[k - 1] : default;
             var probability = score.Period + score.Question + score.Exclamation;
             bool strong = probability >= .57f && score.Comma < .22f && probability > score.Plain;
-            if (!(Complete(left, question) && NewThought(left, right, question, strong)) &&
+            // После «скажи» и «сообщи» дальше может идти содержание
+            // вопроса, поэтому здесь не завершаем просьбу автоматически.
+            bool followUp = right[0] is "я" or "мы" && ContactClause(left) >= 0;
+            if (followUp && (!Intent(right) || left[0] is "скажи" or "скажите" or "сообщи" or "сообщите")) continue;
+            if (!followUp && !(Complete(left, question) && NewThought(left, right, question, strong)) &&
                 !Predicted(left, right, score, seen > 0 ? scores[k].InitialCapital : 0, seen, upper, at == pauseAt)) continue;
             char mark = question ? '?' : Greeting(left) || Thanks(left) ? '!' : RussianPunctuation.ReviewEnd(text[..at], score);
             char initial = text[at + 1];
@@ -234,6 +297,23 @@ internal static class RussianSentences
         bool Plain(int i) => raw[i].Length == w[i].Length;
         string After(int i, string mark = ",") => text.Insert(At(i) + raw[i].Length, mark);
 
+        if (!clipped && ContactClause(w) is >= 0 and var contact && Plain(contact))
+            return After(contact);
+        if (n >= 4 && Plain(n - 3) && w[^3] is "спросить" or "уточнить" or "узнать" &&
+            w[^2] == "а" && w[^1] is "можно" or "можешь" or "можете" or "можем" or "что" or "как" or "когда" or "почему")
+            return After(n - 3);
+        if (n >= 3 && Plain(n - 3) && w[^3] is "подумаем" or "подумай" or "подумайте" or "обсудим" &&
+            w[^2] == "как" && KnownAction(w[^1])) return After(n - 3);
+        if (!clipped && w is ["я" or "мы", "сейчас" or "уже", "проверил" or "проверила" or "проверили", "всё", "работает" or "готово"]
+            && Plain(2) && Plain(3))
+            return After(n - 3, ":");
+        if (!clipped && n >= 7 && w[^3] == "и" && w[^2] is "он" or "она" &&
+            w[^1] is "говорит" or "сказал" or "сказала" or "рассказал" or "рассказала" or "пишет" &&
+            RussianConversation.StudyStatement(w.AsSpan(0, n - 3)) && Enumerable.Range(0, n - 1).All(Plain))
+        {
+            string clause = After(n - 4);
+            return w[^6] == "учиться" ? clause.Remove(At(n - 6) + w[^6].Length - 3, 1) : clause;
+        }
         if (!clipped && n >= 3 && Plain(0) && w[0] is "привет" or "здравствуйте" or "здравствуй" &&
             w[1] is "я" or "мы" && w[2] is "хотел" or "хотела" or "хотим" or "хотели" or "хочу" or "уже" or "тут")
             return After(0);

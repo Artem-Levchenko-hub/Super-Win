@@ -158,10 +158,24 @@ internal static class RussianConversation
             return true;
         if (i + 2 >= words.Length || !PlainGap(text, words[i + 1], words[i + 2]))
             return false;
-        var location = words[i + 2].Read(lower);
-        return next is "в" or "во" && (IsLocation(location, extended) || location is "школе" or "университете" or "институте"
+        return StudyPlace(next, words[i + 2].Read(lower), extended);
+    }
+
+    private static bool StudyPlace(ReadOnlySpan<char> prep, ReadOnlySpan<char> location, bool extended) =>
+        prep is "в" or "во" && (IsLocation(location, extended) || location is "школе" or "университете" or "институте"
             or "академии" or "гимназии" or "колледже" or "лицее" or "магистратуре" or "аспирантуре") ||
-            next is "на" && location is "курсах" or "факультете";
+        prep is "на" && location is "курсах" or "факультете";
+
+    // Только самостоятельная часть «мой друг сейчас учится в школе».
+    // Исключаем зависимый инфинитив и общий союз «знаю, что ... и ...».
+    internal static bool StudyStatement(ReadOnlySpan<string> words)
+    {
+        if (words.Length < 4 || words[^3] is not ("учится" or "учиться") ||
+            !StudyPlace(words[^2], words[^1], true)) return false;
+        var subject = words[..^3];
+        if (subject[^1] is "сейчас" or "уже" or "теперь") subject = subject[..^1];
+        return subject.Length > 0 && subject[^1] != "кто" && StudySubject(subject[^1]) &&
+            subject[..^1] is [] or ["мой" or "моя" or "наш" or "наша"] or ["у", "меня" or "нас"];
     }
 
     private static Edit FindPlace(string text, ReadOnlySpan<char> lower, ReadOnlySpan<Word> words, int i, bool extended)
