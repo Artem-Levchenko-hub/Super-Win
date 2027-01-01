@@ -367,6 +367,8 @@ finally
 WritingRulesTests.Run(Expect);
 GrammarTests.Run(Expect);
 ConversationTests.Run(Expect);
+LiveSentenceTests.Run(standard, Expect);
+FluencyTests.Run(Expect);
 PunctuationTests.Run(standard, Expect);
 TextReviewTests.Run(standard, Expect);
 NeuralTests.Run(standard, Expect);

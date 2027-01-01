@@ -4,6 +4,34 @@ namespace PravVyd.Infrastructure;
 
 internal readonly record struct WritingEdit(string Before, string After)
 {
+    internal bool Live { get; init; }
+    internal bool ExpandWord { get; init; }
+    // Точка и заглавная — одна правка с точным положением буквы.
+    // Ни одна исходная буква не должна быть удалена ради вставки знака.
+    internal bool SentenceStart(int offset) =>
+        offset > 0 && offset + 1 < Before.Length && After.Length == Before.Length + 1 &&
+        Before[offset] == ' ' && After[offset] is '.' or '?' or '!' && After[offset + 1] == ' ' &&
+        char.IsLower(Before[offset + 1]) && After[offset + 2] == char.ToUpperInvariant(Before[offset + 1]) &&
+        Before.AsSpan(offset + 2).SequenceEqual(After.AsSpan(offset + 3));
+
+    internal bool IsSafeLiveEdit
+    {
+        get
+        {
+            int at = Start;
+            if (Before.Length - at is <= 0 or > 50 || After.Length <= at) return false;
+            if (!ExpandWord) return After.Length <= Before.Length || InsertionsOnly(at) || SentenceStart(at);
+            // Заменить часть слова на более длинную можно только с известным
+            // запасом длины в редакторе. Остальные слова должны совпадать.
+            int extra = After.Length - Before.Length;
+            if (extra is < 1 or > 6) return false;
+            int end = Before.Length;
+            while (end > at && Before[end - 1] == After[end - 1 + extra]) end--;
+            return end > at && end - at <= 20 &&
+                Before[at..end].All(char.IsLetter) && After[at..(end + extra)].All(char.IsLetter);
+        }
+    }
+
     private static readonly char[] Separators = " ,—:;.!?-".ToCharArray();
 
     // Пропускаем замену пользовательского слова, но допускаем запятые и дефисы рядом с ним.
@@ -14,8 +42,17 @@ internal readonly record struct WritingEdit(string Before, string After)
         int start = 0, end = oldWords.Length, tail = newWords.Length;
         while (start < end && start < tail && oldWords[start] == newWords[start]) start++;
         while (end > start && tail > start && oldWords[end - 1] == newWords[tail - 1]) { end--; tail--; }
+        int next = start;
         for (int i = start; i < end; i++)
-            if (dictionary.IsPersonal(oldWords[i])) return true;
+        {
+            if (!dictionary.IsPersonal(oldWords[i])) continue;
+            if (!Live) return true;
+            // Перестановка соседнего глагола допустима, если пользовательские
+            // слова сохранены буквально, в том же порядке и с тем же регистром.
+            while (next < tail && newWords[next] != oldWords[i]) next++;
+            if (next == tail) return true;
+            next++;
+        }
         return false;
     }
 
@@ -42,7 +79,7 @@ internal readonly record struct WritingEdit(string Before, string After)
     internal (int Remove, string Text, int Keep, char? Mark)? Replacement(int offset, bool finish)
     {
         if ((uint)offset >= (uint)Before.Length || Before.Length - offset > RussianPunctuation.MaxSuffix ||
-            After.Length > Before.Length) return null;
+            After.Length > Before.Length && !(Live && ExpandWord && !finish && IsSafeLiveEdit)) return null;
         int left = Before.Length, right = After.Length;
         char? mark = null;
         if (finish)
@@ -91,6 +128,17 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     private (string Word, Task<TextInputGuard.Match> Check)? _connector;
     internal Task<TextInputGuard.Match>? ConnectorCheck => _connector?.Check;
     internal volatile bool CapitalizeAfterStop;
+    internal volatile bool LiveSentences;
+    private int _pauseAt = -1;
+    internal void NotePause()
+    {
+        if (LiveSentences && Mode == WritingMode.Extended && _russian && _connector == null && _text.Length > 0)
+            _pauseAt = _text.Length;
+    }
+    private readonly TypingLiteral _literal = new();
+    internal bool InLiteral => _literal.Open;
+    internal void LiteralBackspace() => _literal.Backspace();
+    internal void LiteralSpace(int skipped = 0) => _literal.Space(skipped);
     private int _corrections;
     public int[]? Field { get; private set; }
     public WritingMode Mode { get => _mode; set => _mode = value; }
@@ -99,19 +147,22 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     public bool Failed => _network.Failed;
     public bool PunctuationLoaded => _marks.Loaded;
     public bool PunctuationFailed => _marks.Failed;
-    public bool HasContext => Field is not null;
+    public bool HasContext => Field is not null || InLiteral;
     public bool NeedsRightContext => _unknown is not null && Mode == WritingMode.Extended;
-    public bool NeedsPreview => Mode == WritingMode.Extended && HasContext && _afterStop is null &&
+    public bool NeedsPreview => Mode == WritingMode.Extended && !InLiteral && HasContext && _afterStop is null &&
         _connector is null && (_russian || NeedsRightContext);
 
-    public void Clear()
+    public void Clear(bool keepLiteral = false)
     {
+        bool retain = keepLiteral && InLiteral;
         _text = _next = "";
+        _pauseAt = -1;
+        if (!keepLiteral) _literal.Reset();
         _afterStop = null;
         _connector = null;
         _unknown = null;
         _forecast = _reverse = 0;
-        Field = null;
+        if (!retain) Field = null;
         _clipped = false;
         _network.Clear();
         _marks.Clear();
@@ -145,6 +196,17 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
     public void Remember(string text, bool russian, int[]? field, bool restart = false, bool clipped = false)
     {
         var mode = Mode;
+        // Токен с кавычкой не пройдёт Letters. Защитим цитату до этого
+        // сброса, без записи её слов в контекст или личный словарь.
+        if (restart || field != null && Field != null && !Same(field)) _literal.Reset();
+        if (mode == WritingMode.Extended && LiveSentences && russian && _literal.Remember(text))
+        {
+            var anchor = field ?? Field;
+            Clear(keepLiteral: true);
+            if (InLiteral) Field = anchor;
+            return;
+        }
+        if (InLiteral) Clear();
         if (_afterStop is not null || _connector is not null) Clear();
         if (CapitalizeAfterStop && mode != WritingMode.Off && russian && field is not null &&
             text.Length > 1 && text[^1] is '.' or '?' or '!')
@@ -226,8 +288,10 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         CapitalizeAfterStop && Mode != WritingMode.Off && _afterStop is not null && Same(field) &&
         check is { IsCompletedSuccessfully: true } && check.Result.PrefixMatches && Same(check.Result.Field);
 
-    public WritingEdit? Plan(string original, bool russian, string? direct, int[]? field, bool places = true)
+    public WritingEdit? Plan(string original, bool russian, string? direct, int[]? field, bool places = true,
+        bool canCheckLimit = false, bool checkSpace = false)
     {
+        if (InLiteral) return null;
         if (_connector is { } link)
         {
             _connector = null;
@@ -245,6 +309,34 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
         var before = prefix + original;
 
         var scores = same && russian && mode == WritingMode.Extended ? _marks.Read(prefix + bare) : [];
+        if (same && russian && mode == WritingMode.Extended && LiveSentences)
+        {
+            // Используем уже готовый прогноз. Ни ожидания фоновой модели,
+            // ни обращения к редактору для построения варианта не требуется.
+            var split = !CapitalizeAfterStop || places
+                ? RussianSentences.Boundary(before, scores, _clipped, CapitalizeAfterStop, _pauseAt) : null;
+            var improved = split ?? RussianSentences.Connect(before, _clipped) ?? RussianFluency.Correct(before, _clipped);
+            if (improved != null)
+            {
+                // Если редактор подтвердит только один дополнительный символ,
+                // вводим пояснение двоеточием вместо более длинного «, что».
+                if (checkSpace && improved.Length == before.Length + 5)
+                {
+                    int at = new WritingEdit(before, improved).Start;
+                    if (improved.AsSpan(at, 5).SequenceEqual(", что") &&
+                        improved.AsSpan(at + 5).SequenceEqual(before.AsSpan(at)))
+                    {
+                        // «Он сказал: у меня» меняет говорящего. Пропускаем
+                        // пояснение, если нельзя сохранить исходное лицо.
+                        improved = before.AsSpan(at).StartsWith(" у них ", StringComparison.Ordinal)
+                            ? before.Insert(at, ":") : before;
+                    }
+                }
+                var edit = new WritingEdit(before, improved) { Live = true };
+                if (edit.IsSafeLiveEdit && !edit.ChangesPersonal(dictionary))
+                    return edit;
+            }
+        }
         if (same && russian && mode == WritingMode.Extended &&
             RussianPunctuation.BeforeNewSentence(_text, bare, scores, _clipped) is char mark)
             return new WritingEdit(before, _text + mark + " " + original);
@@ -255,9 +347,17 @@ internal sealed class WritingAssistant(WordDictionary dictionary, WritingMode in
             && corrected != before)
         {
             var proposal = new WritingEdit(before, corrected);
-            if (!proposal.ChangesPersonal(dictionary) &&
-                (corrected.Length <= before.Length || proposal.InsertionsOnly(proposal.Start)))
-                return proposal;
+            if (!proposal.ChangesPersonal(dictionary))
+            {
+                if (corrected.Length <= before.Length || proposal.InsertionsOnly(proposal.Start))
+                    return proposal;
+                if (same && mode == WritingMode.Extended && LiveSentences &&
+                    (canCheckLimit || checkSpace && corrected.Length == before.Length + 1))
+                {
+                    var growing = proposal with { Live = true, ExpandWord = true };
+                    if (growing.IsSafeLiveEdit) return growing;
+                }
+            }
             // Если изменение самого слова не подходит, не теряем контекст и знаки вокруг него.
             if (RussianPunctuation.Insert(before, scores, mode == WritingMode.Extended, clipped: same && _clipped) is { } marks)
                 return new WritingEdit(before, marks);

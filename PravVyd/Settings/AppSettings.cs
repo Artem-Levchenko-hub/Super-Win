@@ -29,6 +29,7 @@ public sealed class AppSettings
     public WritingMode Writing { get; set; } = WritingMode.Economy;
     public bool FinishOnDoubleSpace { get; set; } = true;
     public bool CapitalizeAfterStop { get; set; } = true;
+    public bool LiveSentences { get; set; } = true;
 }
 
 public enum WritingMode { Off, Economy, Extended }

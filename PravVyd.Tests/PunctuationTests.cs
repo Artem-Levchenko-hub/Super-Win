@@ -21,8 +21,10 @@ internal static class PunctuationTests
         expect(model.Predict("я думаю — что")[2] == default, "dash occupies a boundary and has no token");
         var joined = model.Predict("почему кто-то молчит");
         var separate = model.Predict("почему кто то молчит");
-        expect(joined.Length == 3 && joined[1] == separate[2] && joined[2] == separate[3],
-            "hyphenated word keeps both parts but has a single output");
+        expect(joined.Length == 3 && joined[1] == (separate[2] with { InitialCapital = separate[1].InitialCapital })
+            && joined[2] == separate[3], "hyphenated word takes case from its first part and punctuation from its last");
+        expect(sample[0].InitialCapital > sample[1].InitialCapital && sample.All(s => s.InitialCapital is >= 0 and <= 1),
+            "RUPunct distinguishes likely initial capitals");
         expect(model.Predict("").Length == 0 && model.Predict(new string('я', 33)).Length == 0, "input length limits");
         var longWords = string.Join(' ', Enumerable.Repeat("перепроверить", 32));
         var clipped = model.Predict(longWords, 12);

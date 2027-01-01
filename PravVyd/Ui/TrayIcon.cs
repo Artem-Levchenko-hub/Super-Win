@@ -125,6 +125,18 @@ public sealed class TrayIcon : IDisposable
             }
         };
         menu.DropDownItems.Add(capitals);
+        var live = new ToolStripMenuItem("Выстраивать предложения при наборе") { CheckOnClick = true };
+        live.Click += (_, _) =>
+        {
+            writer.LiveSentences = _settings.LiveSentences = live.Checked;
+            _autoLayout.Invalidate();
+            try { _store.Save(_settings); }
+            catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+            {
+                Notify("Настройка действует до перезапуска. Не удалось сохранить изменения.");
+            }
+        };
+        menu.DropDownItems.Add(live);
         var status = new ToolStripMenuItem { Enabled = false };
         menu.DropDownItems.Add(status);
         menu.DropDownOpening += (_, _) =>
@@ -135,6 +147,8 @@ public sealed class TrayIcon : IDisposable
             finish.Enabled = writer.Mode != WritingMode.Off && _autoLayout.Enabled;
             capitals.Checked = writer.CapitalizeAfterStop;
             capitals.Enabled = finish.Enabled;
+            live.Checked = writer.LiveSentences;
+            live.Enabled = writer.Mode == WritingMode.Extended && _autoLayout.Enabled;
             status.Text = !_autoLayout.Enabled || !_autoLayout.IsAvailable ? "Автоисправление выключено" :
                 writer.Mode == WritingMode.Off ? "Проверка письма выключена" :
                 writer.Failed || writer.Mode == WritingMode.Extended && writer.PunctuationFailed

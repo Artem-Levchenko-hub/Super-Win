@@ -4,7 +4,7 @@ using static PravVyd.Infrastructure.BertEncoder;
 namespace PravVyd.Infrastructure;
 
 internal readonly record struct MarkScores(float Comma, float Dash, float Colon, float Question, float Period,
-    float Exclamation, float Plain);
+    float Exclamation, float Plain, float InitialCapital = 0);
 
 /// <summary>RUPunct_small. Одна оценка для каждой границы слов, включая конец фразы.</summary>
 internal sealed class PunctuationModel
@@ -28,6 +28,7 @@ internal sealed class PunctuationModel
         if (parts.Length is 0 or > 48) return [];
         var ids = new List<int>(Max);
         Span<int> start = stackalloc int[parts.Length];
+        Span<int> first = stackalloc int[parts.Length];
         for (int i = 0; i < parts.Length; i++)
         {
             var word = parts[i].AsSpan().TrimEnd(",.:!?;".AsSpan());
@@ -37,7 +38,7 @@ internal sealed class PunctuationModel
                 start[i] = -1;
                 continue;
             }
-            start[i] = ids.Count;
+            first[i] = start[i] = ids.Count;
             // В словаре модели нет дефиса. У «кто-то» остаётся одна граница,
             // но обе части слова должны участвовать в расчёте контекста.
             var hyphen = word.IndexOf('-');
@@ -60,20 +61,34 @@ internal sealed class PunctuationModel
         _encoder.Forward(input[..length]);
 
         var result = new MarkScores[parts.Length];
-        Span<float> scores = stackalloc float[33];
         for (int i = 0; i < parts.Length; i++)
         {
             if (start[i] < offset) continue;
-            // Класс присвоен первому подтокену. Каждому знаку соответствуют три варианта регистра.
-            Project(_encoder.Output(1 + start[i] - offset), _classifier, scores);
-            float max = float.NegativeInfinity, total = 0;
-            foreach (float value in scores) max = Math.Max(max, value);
-            for (int j = 0; j < scores.Length; j++) total += scores[j] = MathF.Exp(scores[j] - max);
-            for (int j = 0; j < scores.Length; j += 3)
-                scores[j] = (scores[j] + scores[j + 1] + scores[j + 2]) / total;
-            result[i] = new(scores[3], scores[9], scores[15], scores[6] + scores[24], scores[0],
-                scores[12], scores[30]);
+            var marks = Classify(1 + start[i] - offset);
+            // Для «кто-то» знак относится к «то», а заглавная к «кто».
+            if (first[i] != start[i])
+                marks = marks with { InitialCapital = first[i] < offset ? 0 : Classify(1 + first[i] - offset).InitialCapital };
+            result[i] = marks;
         }
         return result;
+    }
+
+    private MarkScores Classify(int token)
+    {
+        Span<float> scores = stackalloc float[33];
+        Project(_encoder.Output(token), _classifier, scores);
+        float max = float.NegativeInfinity, total = 0;
+        foreach (float value in scores) max = Math.Max(max, value);
+        for (int j = 0; j < scores.Length; j++) total += scores[j] = MathF.Exp(scores[j] - max);
+        // Первый класс каждой тройки — заглавная первая буква. Сохраняем
+        // оценку до суммирования, без повторного запуска модели.
+        float capital = 0;
+        for (int j = 0; j < scores.Length; j += 3)
+        {
+            capital += scores[j];
+            scores[j] = (scores[j] + scores[j + 1] + scores[j + 2]) / total;
+        }
+        return new(scores[3], scores[9], scores[15], scores[6] + scores[24], scores[0],
+            scores[12], scores[30], capital / total);
     }
 }

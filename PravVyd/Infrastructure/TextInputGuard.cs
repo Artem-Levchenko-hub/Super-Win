@@ -63,7 +63,7 @@ internal sealed class TextInputGuard
     }
 
     internal readonly record struct Match(int[]? Field, bool PrefixMatches, bool? LeftToRight = null);
-    internal enum Purpose { Edit, ConfirmEnd, EditAtEnd }
+    internal enum Purpose { Edit, ConfirmEnd, EditAtEnd, AfterSpace }
     public int[]? ReadyField => Origin is { IsCompletedSuccessfully: true } ? Origin.Result.Field : null;
 
     public Match Verify(string original, bool verifyText, string prefix, int[]? previousField,
@@ -71,7 +71,7 @@ internal sealed class TextInputGuard
     {
         // Даже в нативном Edit замена нескольких слов требует точного совпадения всего суффикса.
         // Бюджет длиннее только на явное завершение двойным пробелом. Буквы не ждут его.
-        var timeout = purpose == Purpose.ConfirmEnd ? 60 : original == " " ? 220 :
+        var timeout = purpose == Purpose.ConfirmEnd ? 60 : purpose == Purpose.AfterSpace ? 90 : original == " " ? 220 :
             _firstCheck ? 120 : prefix.Length > 0 ? 90 : 60;
         // Отсчёт для второго пробела включает проверку регистра на этом же нажатии.
         long deadline = (startedAt ?? Environment.TickCount64) + timeout;
@@ -151,7 +151,13 @@ internal sealed class TextInputGuard
             // DocumentRange. Пробел и слово перед ним всё равно проверяем буквально.
             if (purpose != Purpose.Edit && caret.CompareEndpoints(TextPatternRangeEndpoint.End,
                     ((TextPattern)pattern).DocumentRange, TextPatternRangeEndpoint.End) < 0)
+            {
+                // Сразу после пробела Chromium может показать новый конец
+                // документа вместе со старой кареткой. Только повторная полная
+                // сверка вправе подтвердить ввод. В середине текста не пишем.
+                incomplete = purpose == Purpose.AfterSpace;
                 return default;
+            }
 
             // Не читаем документ. При расхождении в начале допустима только замена текущего слова.
             var length = prefix.Length + original.Length;

@@ -9,6 +9,7 @@ internal sealed class AutoLayoutWord(WordDictionary dictionary)
     private readonly char[] _en = new char[Limit];
     private readonly char[] _ru = new char[Limit];
     private int _length;
+    internal int Length => _length;
     public bool IsEmpty => _length == 0;
 
     public string? Original(bool russian) =>
